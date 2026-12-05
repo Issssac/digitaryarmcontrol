@@ -40,13 +40,25 @@ pub const JOINTS: [JointSpec; NUM_JOINTS] = [
 ];
 
 /// The arm's own start-up pose: upper arm up, forearm level, gripper closed.
-const HOME: [f32; NUM_JOINTS] = [0.0, 0.0, deg(90.0), 0.0];
+const START: [f32; NUM_JOINTS] = [0.0, 0.0, deg(90.0), 0.0];
+
+/// Where Reset and idle drift take the arm: upper arm leaning back, forearm
+/// folded forward and down, so base, elbow and tool make a triangle with its
+/// weight over the base. The gripper points 30° below level.
+pub const REST: [f32; NUM_JOINTS] = [0.0, deg(-20.0), deg(140.0), 0.0];
 
 /// The tool point never goes lower than this above the desk the arm stands on:
 /// with Follow on, the real arm is sent the same pose.
 const MIN_TOOL_HEIGHT: f32 = 0.01;
 
-/// Idle drift back to the home pose: speed proportional to the distance, capped.
+/// How far the gripper may tilt, from straight up (zenith) to straight down
+/// (nadir): it stops 10° short of pointing straight up and 20° short of
+/// pointing straight down. Shoulder and elbow turn about parallel axes, so the
+/// tilt is simply their sum: 0 straight up, 90° level, 180° straight down.
+pub const TILT_MIN: f32 = deg(10.0);
+pub const TILT_MAX: f32 = deg(160.0);
+
+/// Idle drift back to the rest pose: speed proportional to the distance, capped.
 const DRIFT_GAIN: f32 = 2.0;
 const DRIFT_MAX_SPEED: f32 = deg(6.0);
 
@@ -80,12 +92,14 @@ pub struct Arm {
 }
 
 impl Arm {
+    /// At the arm's start-up pose (as the real arm powers up).
     pub fn new() -> Self {
-        Self { q: HOME, vel: [0.0; NUM_JOINTS], input: [0.0; NUM_JOINTS] }
+        Self { q: START, vel: [0.0; NUM_JOINTS], input: [0.0; NUM_JOINTS] }
     }
 
+    /// Straight to the rest pose, at rest.
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self { q: REST, ..Self::new() };
     }
 
     /// Velocity command for a joint, -1..1 of its max speed.
@@ -114,13 +128,18 @@ impl Arm {
         self.input = [0.0; NUM_JOINTS];
     }
 
+    /// How far the gripper is tilted from straight up (radians): see `TILT_MIN`.
+    pub fn tilt(&self) -> f32 {
+        self.q[1] + self.q[2]
+    }
+
     pub fn velocity(&self, joint: usize) -> f32 {
         self.vel[joint]
     }
 
-    /// Velocity command (-1..1) that eases an idle joint back towards home.
+    /// Velocity command (-1..1) that eases an idle joint back towards the rest pose.
     pub fn drift_input(&self, joint: usize) -> f32 {
-        let v = (DRIFT_GAIN * (HOME[joint] - self.q[joint])).clamp(-DRIFT_MAX_SPEED, DRIFT_MAX_SPEED);
+        let v = (DRIFT_GAIN * (REST[joint] - self.q[joint])).clamp(-DRIFT_MAX_SPEED, DRIFT_MAX_SPEED);
         v / JOINTS[joint].max_speed
     }
 
@@ -135,6 +154,28 @@ impl Arm {
             self.q[j] = q.clamp(spec.min, spec.max);
             if q != self.q[j] {
                 self.vel[j] = 0.0;
+            }
+        }
+        // Shoulder and elbow stop where they would tilt the gripper past its
+        // limits. Only what pushes it further out is held back, in proportion
+        // to each joint's share; a pose already outside (mirrored from the real
+        // arm) may come back in but not go further.
+        let (was, tilt) = (before[1] + before[2], self.q[1] + self.q[2]);
+        let excess = if tilt > TILT_MAX.max(was) {
+            tilt - TILT_MAX.max(was)
+        } else if tilt < TILT_MIN.min(was) {
+            tilt - TILT_MIN.min(was)
+        } else {
+            0.0
+        };
+        if excess != 0.0 {
+            let share = [1, 2].map(|j| ((self.q[j] - before[j]) * excess.signum()).max(0.0));
+            let total = share[0] + share[1];
+            for (i, j) in [1, 2].into_iter().enumerate() {
+                if share[i] > 0.0 {
+                    self.q[j] -= excess * share[i] / total;
+                    self.vel[j] = 0.0;
+                }
             }
         }
         // Shoulder and elbow stop where they would push the tool into the desk.
@@ -276,29 +317,47 @@ mod tests {
     }
 
     #[test]
-    fn drift_eases_back_to_home_slowly() {
+    fn drift_eases_back_to_rest_slowly() {
         let mut arm = Arm::new();
-        arm.q[2] = HOME[2] + deg(40.0);
+        arm.reset();
+        arm.q[2] = REST[2] - deg(40.0);
         let start = arm.q[2];
         for _ in 0..60 {
             arm.set_input(2, arm.drift_input(2));
             arm.step(1.0 / 60.0);
         }
         // at most ~6°/s for one second
-        let moved = start - arm.q[2];
+        let moved = arm.q[2] - start;
         assert!(moved > deg(4.0) && moved < deg(6.5), "moved {}°", moved.to_degrees());
         for _ in 0..60 * 30 {
             arm.set_input(2, arm.drift_input(2));
             arm.step(1.0 / 60.0);
         }
-        assert!((arm.q[2] - HOME[2]).abs() < deg(0.5));
+        assert!((arm.q[2] - REST[2]).abs() < deg(0.5));
+    }
+
+    #[test]
+    fn reset_folds_the_arm_into_its_rest_triangle() {
+        let mut arm = Arm::new();
+        arm.set_angles([deg(40.0), deg(30.0), deg(60.0), deg(50.0)]);
+        arm.reset();
+        assert_eq!(arm.q, REST);
+        // upper arm leaning back, the tool in front of the base and clear of the desk,
+        // the gripper pointing down within its tilt limits
+        let f = arm.frames();
+        let elbow = f.link3.transform_point3(Vec3::ZERO);
+        let tool = arm.end_effector();
+        assert!(elbow.x < 0.0 && tool.x > 0.1 && tool.y > 0.1, "elbow {elbow}, tool {tool}");
+        let (_, dir) = arm.planar_tool();
+        assert!(dir.y < -0.4 && dir.x > 0.7, "{dir}");
+        assert!(arm.tilt() > TILT_MIN && arm.tilt() < TILT_MAX);
     }
 
     #[test]
     fn the_tool_stops_at_the_desk_and_can_still_lift_off() {
         let mut arm = Arm::new();
+        // leaning forward with the forearm level reaches the desk well inside the tilt limit
         arm.set_input(1, 1.0);
-        arm.set_input(2, 1.0);
         for _ in 0..600 {
             arm.step(0.016);
             assert!(arm.end_effector().y > MIN_TOOL_HEIGHT - 0.005, "{}", arm.end_effector());
@@ -344,5 +403,64 @@ mod tests {
         arm.set_angles([0.0, deg(200.0), 0.0, f32::NAN]);
         assert_eq!(arm.angle(1), JOINTS[1].max);
         assert_eq!(arm.angle(3), 0.0);
+    }
+
+    /// The gripper's tilt from straight up, from the kinematics.
+    fn tilt_from_zenith(arm: &Arm) -> f32 {
+        let (_, d) = arm.planar_tool();
+        d.y.clamp(-1.0, 1.0).acos()
+    }
+
+    #[test]
+    fn tilt_is_shoulder_plus_elbow() {
+        let mut arm = Arm::new();
+        for (s, e) in [(0.0, 30.0), (0.0, 90.0), (-40.0, 120.0), (30.0, 100.0), (60.0, 100.0)] {
+            arm.set_angles([0.0, deg(s), deg(e), 0.0]);
+            assert!((tilt_from_zenith(&arm) - arm.tilt()).abs() < deg(0.5), "{s} {e}: {}", tilt_from_zenith(&arm).to_degrees());
+        }
+    }
+
+    #[test]
+    fn the_gripper_stops_short_of_straight_up_and_straight_down() {
+        let run = |arm: &mut Arm, s: f32, e: f32| {
+            arm.set_input(1, s);
+            arm.set_input(2, e);
+            for _ in 0..400 {
+                arm.step(0.016);
+                assert!(arm.tilt() >= TILT_MIN - 1e-4 && arm.tilt() <= TILT_MAX + 1e-4, "{}°", arm.tilt().to_degrees());
+            }
+        };
+        // the elbow alone, from level: up stops 10° from the zenith, down 20° from the nadir
+        let mut arm = Arm::new();
+                run(&mut arm, 0.0, 1.0);
+        assert!((arm.tilt() - TILT_MAX).abs() < 1e-4, "{}°", arm.tilt().to_degrees());
+        assert!((tilt_from_zenith(&arm) - deg(160.0)).abs() < deg(0.5));
+        run(&mut arm, 0.0, -1.0);
+        assert!((arm.tilt() - TILT_MIN).abs() < 1e-4, "{}°", arm.tilt().to_degrees());
+        assert!(arm.angle(2) > JOINTS[2].min + deg(1.0), "the tilt limit stopped it, not the elbow's own");
+        // at the limit, a joint that tilts back still moves while the other is held
+        let s = arm.angle(1);
+        let e = arm.angle(2);
+        arm.set_input(1, 1.0);
+        arm.set_input(2, -1.0);
+        for _ in 0..10 {
+            arm.step(0.016);
+        }
+        assert!(arm.angle(1) > s + deg(2.0) && arm.angle(2) < e, "{} {}", arm.angle(1), arm.angle(2));
+        assert!(arm.tilt() >= TILT_MIN - 1e-4);
+    }
+
+    #[test]
+    fn a_pose_outside_the_tilt_limits_can_come_back_but_not_go_further() {
+        let mut arm = Arm::new();
+        arm.set_angles([0.0; NUM_JOINTS]); // mirrored from the real arm: straight up
+        arm.set_input(2, -1.0);
+        arm.step(0.016);
+        assert_eq!(arm.tilt(), 0.0);
+        arm.set_input(2, 1.0);
+        for _ in 0..10 {
+            arm.step(0.016);
+        }
+        assert!(arm.tilt() > 0.05);
     }
 }

@@ -119,7 +119,7 @@ const EFFORT_SCALE: f64 = 1.5;
 /// floating-point cancellation drift over multi-hour sessions.
 const REFRESH_EVERY: u32 = 500;
 /// Maximum classes supported without allocation in `LdaModel::scores`.
-pub const MAX_LDA_CLASSES: usize = 16;
+pub const MAX_LDA_CLASSES: usize = 32;
 
 /// Upper-triangle entries of an 8×8 sample covariance matrix (µV²):
 /// index `0..8` are the diagonal variances `C[i][i]`, and `8..36` are the

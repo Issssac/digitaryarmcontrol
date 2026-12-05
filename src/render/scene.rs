@@ -5,7 +5,7 @@
 use glam::{Mat4, Quat, Vec3};
 
 use crate::arm::{Arm, JOINTS};
-use crate::world::{World, BOX_SIZE};
+use crate::world::{Game, World, BOX_SIZE};
 
 pub type Color = [f32; 4];
 
@@ -15,6 +15,11 @@ pub const ACCENT: Color = [0.20, 0.85, 1.00, 1.0];
 pub const JAW: Color = [0.33, 0.89, 0.65, 1.0];
 pub const CRATE: Color = [0.95, 0.80, 0.25, 1.0];
 pub const CRATE_BAND: Color = [0.70, 0.36, 0.07, 1.0];
+/// Outline still to trace, and traced.
+pub const TO_TRACE: Color = [0.95, 0.55, 0.85, 1.0];
+pub const TRACED: Color = [0.33, 0.89, 0.45, 1.0];
+/// Size of each point of the outline (m).
+const TRACE_DOT: f32 = 0.007;
 
 /// Link meshes in kinematic order; the page loads `models/<name>.stl` in this order.
 pub const LINK_MESHES: [&str; 5] = ["base_link", "link1", "link2", "link3", "gripper_link"];
@@ -50,8 +55,20 @@ fn strut(frame: Mat4, a: Vec3, b: Vec3, radius: f32, color: Color) -> Part {
     Part { shape: Shape::Cylinder, model: frame * Mat4::from_scale_rotation_translation(scale, rot, (a + b) * 0.5), color }
 }
 
-/// The box on the desk (or in the gripper).
+/// The box on the desk (or in the gripper), or the outline to trace.
 pub fn world_parts(world: &World, tool: Mat4) -> Vec<Part> {
+    if world.game() == Game::Trace {
+        let trace = world.trace();
+        return trace
+            .points()
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let (color, size) = if trace.traced(i) { (TRACED, TRACE_DOT * 1.3) } else { (TO_TRACE, TRACE_DOT) };
+                block(Mat4::from_translation(p), Vec3::ZERO, Vec3::splat(size), color)
+            })
+            .collect();
+    }
     let crate_ = world.box_pose(tool);
     vec![
         block(crate_, Vec3::ZERO, Vec3::splat(BOX_SIZE), CRATE),

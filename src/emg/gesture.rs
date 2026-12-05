@@ -84,18 +84,42 @@ const LEVEL_MIN_ROOM: f64 = 2.2;
 /// that keeps resting noise from twitching the axis.
 const REST_BUFFER: f64 = 0.4;
 /// A gesture only starts driving after this long past the buffer.
-const COMMIT_S: f32 = 0.1;
+const COMMIT_S: f32 = 0.2;
 /// Default gain on the axis speed.
 const DEFAULT_GAIN: f32 = 1.0;
-/// Up to two gestures decode at once. The strongest always counts; the
+/// The arm's speed follows the decoded speed through these time constants (s):
+/// a little slower to speed up than to slow down, so a moment's wobble or a
+/// sample that cuts out doesn't jolt the arm, and letting go still stops it soon.
+const SPEED_RISE_S: f32 = 0.2;
+const SPEED_FALL_S: f32 = 0.1;
+/// Up to two gestures decode at once. The leader always counts; the
 /// runner-up joins it (a compound movement) once it has read this many of its
-/// standard deviations above what the strongest one's crosstalk onto it
+/// standard deviations above what the leader's crosstalk onto it
 /// predicts (its coupling) for COMPOUND_COMMIT_S, i.e. it is really being made
 /// too. The pair then holds until the weaker of the two drops below
 /// COMPOUND_EXIT_SIGMAS, whichever of them is the stronger by then.
-const COMPOUND_SIGMAS: f64 = 2.0;
-const COMPOUND_EXIT_SIGMAS: f64 = 1.0;
+const COMPOUND_SIGMAS: f64 = 3.0;
+const COMPOUND_EXIT_SIGMAS: f64 = 1.5;
 const COMPOUND_COMMIT_S: f32 = 0.1;
+/// Two movements whose patterns point this close together (cosine) are never
+/// read as made together: the electrodes can't tell them apart, so the second
+/// one reading high is the first one's crosstalk.
+const COMPOUND_MAX_COS: f64 = 0.95;
+/// While a movement is driving, another only takes over once it has been the
+/// strongest for this long: a moment's crosstalk from the one being made doesn't
+/// twitch the arm into another movement.
+const SWITCH_S: f32 = 0.25;
+/// Letting go of a movement often makes another read high for a moment (the
+/// muscles settling, or the opposite ones catching the finger). For this long
+/// after a movement stops, no other that was at rest may start. Its commit time
+/// runs meanwhile, so the next movement still starts this soon after a release.
+const RELEASE_S: f32 = 0.2;
+/// Only a movement that drove at least this long counts as let go: a moment's
+/// misreading at the start of another movement doesn't hold the real one off.
+const RELEASE_MIN_S: f32 = 0.4;
+/// A movement that has been past its buffer this long when another lets go is
+/// already under way and isn't held off.
+const UNDERWAY_S: f32 = 0.3;
 /// Calibration: a sample is a hit when it points within this cosine of its
 /// own movement's pattern; the rest (wandering moments, the wrong
 /// contraction) are misses and don't shape the pattern. Only its own pattern
@@ -117,14 +141,33 @@ const LEARN_MEMORY: f64 = 8.0;
 /// Floor on a coupling's standard deviation, so a very clean calibration can't
 /// make every flicker of the runner-up count as a compound.
 const COUPLING_MIN_SD: f64 = 0.02;
+/// With the classifier gating, calibration holds read near zero on other
+/// movements in-sample; a higher scatter floor keeps slight out-of-sample
+/// bleed from firing a second movement as a compound.
+const LDA_COUPLING_MIN_SD: f64 = 0.12;
 /// Which movement it is (see decoder.rs): a shrinkage LDA over each 200 ms
-/// window's relative log-RMS and inter-channel correlations, trained on the
-/// calibration holds and the rest postures. The patterns say how hard; the
-/// classifier gates each movement by how sure it is that this is the one (and
-/// not a rest). Shrinkage of its within-class covariance, and the gate's
-/// temperature in discriminant units.
-const LDA_SHRINK: f64 = 0.25;
-const LDA_TEMP: f64 = 2.0;
+/// window's relative log-RMS and inter-channel correlations, trained on
+/// separate prototypes per effort tier (hard, half-strength, faint) of each
+/// movement and on each rest posture. Shrinkage of its within-class covariance,
+/// and the gate's temperature in discriminant units.
+const LDA_SHRINK: f64 = 0.35;
+const LDA_TEMP: f64 = 1.0;
+/// Live discriminant log-scores (relative to the current best class, floored at
+/// SCORE_FLOOR so a quiet movement isn't buried far below zero before onset)
+/// smooth with SCORE_TAU_S before gating: brief EMG burst jitter can't flip the
+/// active movement, while genuine switches still cross in ~100 ms.
+const SCORE_TAU_S: f32 = 0.10;
+const SCORE_FLOOR: f64 = -6.0;
+/// Minimum classifier confidence to start leading/driving or to join a compound.
+const GATE_COMMIT_MIN: f64 = 0.45;
+const GATE_COMPOUND_MIN: f64 = 0.35;
+/// Faint windows used for the low-effort prototype must rise at least this far
+/// above resting noise (z-norm) and point along the movement's pattern.
+const FAINT_PROTO_MIN_Z: f64 = 1.8;
+const FAINT_PROTO_MIN_COS: f64 = 0.35;
+/// When a movement has too few clean faint windows, synthesize its low-SNR
+/// prototype by mixing this share of its medium/hard covariance onto limp rest.
+const FAINT_SYNTH_MIX: f64 = 0.10;
 /// Calibration keeps the classifier features of every FEAT_EVERY-th sample.
 const FEAT_EVERY: usize = 10;
 /// Each hard and half-strength recording is this many separate holds (GESTURE_S
@@ -300,8 +343,10 @@ pub struct Bands {
     pub stasis: f64,
     /// Moving needs this much (the buffer above stasis).
     pub rest_exit: f64,
-    /// Full speed from here.
+    /// Starts driving in earnest from here (the faint hold, stepped by training).
     pub level: f64,
+    /// Full speed from here: the half-strength hold, or the level if higher.
+    pub full: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -481,8 +526,13 @@ pub struct GestureControl<const G: usize> {
     templates: [Option<Features>; G],
     /// Current noise floor of each gesture: the posture floors, blended by posture.
     stasis: [f64; G],
-    /// Power at which each gesture drives its axis at full speed.
+    /// Power at which each gesture starts driving its axis in earnest (from the
+    /// faint hold, stepped by training).
     level: [f64; G],
+    /// Power of the half-strength hold as it decodes live: full speed from here
+    /// (or from the level, if that is higher), so speed follows effort between
+    /// faint and half strength instead of hitting full at faint.
+    top: [f64; G],
     report: [GestureReport; G],
     pub gain: f32,
     envelope: [f32; NUM_CHANNELS],
@@ -510,6 +560,14 @@ pub struct GestureControl<const G: usize> {
     active: [bool; G],
     /// Time each gesture has been past its buffer while not yet active.
     rising_t: [f32; G],
+    /// Time since a movement last let go (see RELEASE_S).
+    release_t: f32,
+    /// Movements held off since the last release until they read below their buffer.
+    held_off: [bool; G],
+    /// How long each movement has been driving.
+    active_t: [f32; G],
+    /// How long each movement has read past its buffer, driving or not.
+    above_t: [f32; G],
     /// coupling[a][b]: b's power when only a is made, as (slope on a's power,
     /// standard deviation around it). Worked out from the recordings, not saved.
     coupling: [[(f64, f64); G]; G],
@@ -517,14 +575,25 @@ pub struct GestureControl<const G: usize> {
     compound: Option<(usize, usize)>,
     /// Time the runner-up has stood out from the strongest one's crosstalk.
     compound_t: f32,
+    /// The single movement allowed to drive (with its compound partner, if any).
+    leader: Option<usize>,
+    /// Time another movement has been the strongest while the leader drives.
+    switch_t: f32,
     run: Option<Run>,
     inputs: [f32; NUM_JOINTS],
+    /// The decoded speed each axis is heading for; `inputs` follows it.
+    target: [f32; NUM_JOINTS],
     /// Rolling covariance of the filtered (not rectified) signal, for the classifier.
     cov: CovTracker,
     /// Classifier features of the current sample (raw effort slot), once the window is full.
     feat: Option<[f64; NUM_FEATS]>,
     feats: Vec<FeatRec>,
     lda: Option<Lda>,
+    /// Smoothed relative discriminant scores for movements and rest, and current gate.
+    score_ema: [f64; G],
+    rest_ema: f64,
+    score_ready: bool,
+    last_gate: [f64; G],
     /// Use the classifier when there is one (off: the patterns alone, as before).
     pub use_lda: bool,
     /// Learn compound patterns in live use (only when decoding by the patterns alone).
@@ -683,6 +752,7 @@ impl<const G: usize> GestureControl<G> {
             templates: [None; G],
             stasis: [STASIS_MIN; G],
             level: [LEVEL_MAX; G],
+            top: [0.0; G],
             report: [GestureReport::default(); G],
             gain: DEFAULT_GAIN,
             envelope: [0.0; NUM_CHANNELS],
@@ -699,15 +769,26 @@ impl<const G: usize> GestureControl<G> {
             power: [0.0; G],
             active: [false; G],
             rising_t: [0.0; G],
+            release_t: 0.0,
+            held_off: [false; G],
+            active_t: [0.0; G],
+            above_t: [0.0; G],
             coupling: [[(0.0, COUPLING_MIN_SD); G]; G],
             compound: None,
             compound_t: 0.0,
+            leader: None,
+            switch_t: 0.0,
             run: None,
             inputs: [0.0; NUM_JOINTS],
+            target: [0.0; NUM_JOINTS],
             cov: CovTracker::new(),
             feat: None,
             feats: Vec::new(),
             lda: None,
+            score_ema: [0.0; G],
+            rest_ema: 0.0,
+            score_ready: false,
+            last_gate: [1.0; G],
             use_lda: true,
             learn_in_use: true,
             car: false,
@@ -747,7 +828,9 @@ impl<const G: usize> GestureControl<G> {
         // patterns (and the classifier) are re-learned from the recordings, so a
         // calibration saved by an older version decodes as this one would
         self.relearn();
+        self.update_stasis();
         self.update_coupling();
+        self.update_top();
         self.reset_state();
     }
 
@@ -761,11 +844,22 @@ impl<const G: usize> GestureControl<G> {
         self.posture_w.iter_mut().for_each(|w| *w = 0.0);
         self.active = [false; G];
         self.rising_t = [0.0; G];
+        self.release_t = 0.0;
+        self.held_off = [false; G];
+        self.active_t = [0.0; G];
+        self.above_t = [0.0; G];
         self.compound = None;
         self.compound_t = 0.0;
+        self.leader = None;
+        self.switch_t = 0.0;
         self.inputs = [0.0; NUM_JOINTS];
+        self.target = [0.0; NUM_JOINTS];
         self.cov.reset();
         self.feat = None;
+        self.score_ema = [0.0; G];
+        self.rest_ema = 0.0;
+        self.score_ready = false;
+        self.last_gate = [1.0; G];
     }
 
     /// Some gesture is calibrated, so the decoder runs.
@@ -815,7 +909,7 @@ impl<const G: usize> GestureControl<G> {
         let stasis = self.stasis[g];
         let (lo, hi) = self.level_limits(g);
         let level = self.level[g].clamp(lo, hi);
-        Bands { stasis, rest_exit: stasis + REST_BUFFER * (level - stasis), level }
+        Bands { stasis, rest_exit: stasis + REST_BUFFER * (level - stasis), level, full: self.top[g].max(level) }
     }
 
     /// Range the level may take: a little above the noise floor, at most LEVEL_MAX.
@@ -846,6 +940,76 @@ impl<const G: usize> GestureControl<G> {
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map(|(g, _)| g)
         })
+    }
+
+    /// Per channel: the movement whose muscle it most likely sits over, each
+    /// movement on one channel at most; None without contact or calibration.
+    /// Judged by how much more each hard hold moves a channel than the other
+    /// holds do: log amplitudes with every channel's gain and every hold's
+    /// strength taken out, so a channel that's noisy at rest (small z-scores
+    /// everywhere) isn't passed over. Then the best one-to-one match.
+    pub fn channel_sites(&self) -> [Option<usize>; NUM_CHANNELS] {
+        let mut out = [None; NUM_CHANNELS];
+        let usable = self.usable();
+        let chans: Vec<usize> = (0..NUM_CHANNELS).filter(|&c| usable[c]).collect();
+        let moves: Vec<usize> =
+            (0..G).filter(|&g| self.templates[g].is_some() && !self.data[g].hard_rec.is_empty()).collect();
+        let (nm, nc) = (moves.len(), chans.len());
+        if nm < 2 || nc == 0 {
+            return out;
+        }
+        let amp: Vec<Vec<f64>> = moves
+            .iter()
+            .map(|&g| {
+                let m = mean(&self.data[g].hard_rec);
+                chans.iter().map(|&c| m[c]).collect()
+            })
+            .collect();
+        let top = amp.iter().flatten().fold(0.0f64, |a, &b| a.max(b));
+        if top <= 0.0 {
+            return out;
+        }
+        let mut s: Vec<Vec<f64>> = amp.iter().map(|r| r.iter().map(|&v| v.max(0.02 * top).ln()).collect()).collect();
+        let row: Vec<f64> = s.iter().map(|r| r.iter().sum::<f64>() / nc as f64).collect();
+        let col: Vec<f64> = (0..nc).map(|j| s.iter().map(|r| r[j]).sum::<f64>() / nm as f64).collect();
+        for (i, r) in s.iter_mut().enumerate() {
+            for (j, v) in r.iter_mut().enumerate() {
+                *v -= row[i] + col[j];
+            }
+        }
+        // channel by channel, over the set of movements already given out;
+        // a channel goes without only when there are more channels than movements
+        const NONE: f64 = -1e6;
+        let states = 1usize << nm;
+        let mut best = vec![vec![f64::NEG_INFINITY; states]; nc + 1];
+        let mut from = vec![vec![(0usize, None::<usize>); states]; nc + 1];
+        best[0][0] = 0.0;
+        for j in 0..nc {
+            for mask in 0..states {
+                let b = best[j][mask];
+                if b == f64::NEG_INFINITY {
+                    continue;
+                }
+                if b + NONE > best[j + 1][mask] {
+                    best[j + 1][mask] = b + NONE;
+                    from[j + 1][mask] = (mask, None);
+                }
+                for i in (0..nm).filter(|&i| mask & (1 << i) == 0) {
+                    let (next, v) = (mask | 1 << i, b + s[i][j]);
+                    if v > best[j + 1][next] {
+                        best[j + 1][next] = v;
+                        from[j + 1][next] = (mask, Some(i));
+                    }
+                }
+            }
+        }
+        let mut mask = (0..states).max_by(|&a, &b| best[nc][a].total_cmp(&best[nc][b])).unwrap_or(0);
+        for j in (0..nc).rev() {
+            let (prev, pick) = from[j + 1][mask];
+            out[chans[j]] = pick.map(|i| moves[i]);
+            mask = prev;
+        }
+        out
     }
 
     /// Per channel: activity from rest (0) to the strongest hard contraction
@@ -927,25 +1091,59 @@ impl<const G: usize> GestureControl<G> {
         }
     }
 
-    /// How sure the classifier is of each movement (0..1): its share against
-    /// the best class, and against the best rest. All 1 without a classifier;
-    /// all 0 while the window fills.
-    fn gate(&self, feat: Option<&[f64; NUM_FEATS]>) -> [f64; G] {
-        let Some(lda) = self.lda.as_ref().filter(|_| self.use_lda) else { return [1.0; G] };
-        let Some(f) = feat else { return [0.0; G] };
+    /// Relative discriminant scores `(movement_scores, rest_score)` shifted by
+    /// the overall maximum and floored at `SCORE_FLOOR`. Each movement takes
+    /// the best of its effort-tier prototypes (`g`, `g + G`, `g + 2*G`); rest
+    /// takes the best of its posture prototypes (`>= 3*G`).
+    fn raw_scores(&self, f: &[f64; NUM_FEATS]) -> Option<([f64; G], f64)> {
+        let lda = self.lda.as_ref().filter(|_| self.use_lda)?;
         let mut out = [(0usize, 0.0f64); MAX_LDA_CLASSES];
         let n = lda.model.scores(&with_effort(*f, lda.rest_mlr), &mut out);
-        let s = &out[..n];
-        let s_max = s.iter().map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
-        let s_rest = s.iter().filter(|x| x.0 >= G).map(|x| x.1).fold(f64::NEG_INFINITY, f64::max);
-        let mut gate = [0.0; G];
-        for &(c, sc) in s {
-            if c < G {
-                let vs_rest = if s_rest.is_finite() { 1.0 / (1.0 + (-(sc - s_rest) / LDA_TEMP).exp()) } else { 1.0 };
-                gate[c] = ((sc - s_max) / LDA_TEMP).exp() * vs_rest;
+        if n == 0 {
+            return None;
+        }
+        let mut g_sc = [f64::NEG_INFINITY; G];
+        let mut r_sc = f64::NEG_INFINITY;
+        for &(cls, sc) in &out[..n] {
+            if cls < 3 * G {
+                let g = cls % G;
+                g_sc[g] = g_sc[g].max(sc);
+            } else {
+                r_sc = r_sc.max(sc);
             }
         }
-        gate
+        let all_max = g_sc.iter().copied().fold(r_sc, f64::max);
+        let g_rel = std::array::from_fn(|g| {
+            if g_sc[g].is_finite() { (g_sc[g] - all_max).max(SCORE_FLOOR) } else { f64::NEG_INFINITY }
+        });
+        let r_rel = if r_sc.is_finite() { (r_sc - all_max).max(SCORE_FLOOR) } else { f64::NEG_INFINITY };
+        Some((g_rel, r_rel))
+    }
+
+    fn gate_from_scores(&self, g_sc: &[f64; G], r_sc: f64) -> [f64; G] {
+        let s_max = g_sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if !s_max.is_finite() {
+            return [0.0; G];
+        }
+        std::array::from_fn(|g| {
+            if !g_sc[g].is_finite() || self.templates[g].is_none() {
+                return 0.0;
+            }
+            let vs_rest = if r_sc.is_finite() { 1.0 / (1.0 + (-(g_sc[g] - r_sc) / LDA_TEMP).exp()) } else { 1.0 };
+            ((g_sc[g] - s_max) / LDA_TEMP).exp() * vs_rest
+        })
+    }
+
+    /// How sure the classifier is of each movement (0..1): its share against
+    /// the best movement, and against the best rest. All 1 without a classifier;
+    /// all 0 while the window fills.
+    fn gate(&self, feat: Option<&[f64; NUM_FEATS]>) -> [f64; G] {
+        if self.lda.is_none() || !self.use_lda {
+            return [1.0; G];
+        }
+        let Some(f) = feat else { return [0.0; G] };
+        let Some((g_sc, r_sc)) = self.raw_scores(f) else { return [0.0; G] };
+        self.gate_from_scores(&g_sc, r_sc)
     }
 
     /// Power of each movement in activation `x`. By the patterns alone (also
@@ -969,10 +1167,12 @@ impl<const G: usize> GestureControl<G> {
         fr.and_then(|r| r.at(i)).map(|c| raw_features(&c, &seen))
     }
 
-    /// How far a movement's power is from its noise floor to its level (1 = at the level).
+    /// How far a movement's power is from its noise floor toward full speed:
+    /// measured against `full` (half-strength) rather than `level` (faint) so a
+    /// movement whose faint hold happened to be extra quiet doesn't outrank stronger ones.
     fn excess(&self, g: usize) -> f64 {
         let b = self.bands(g);
-        (self.power[g] - b.stasis) / (b.level - b.stasis).max(1e-6)
+        (self.power[g] - b.stasis) / (b.full - b.stasis).max(1e-6)
     }
 
     /// What the faint round watches: with the classifier, the ungated power,
@@ -985,21 +1185,65 @@ impl<const G: usize> GestureControl<G> {
     /// holds of every movement with a pattern. None until the limp rest and
     /// every such movement have recordings.
     fn fit_lda(&mut self) {
+        self.fit_classifier();
+        // the classifier gates what the half-strength hold reads live
+        self.update_top();
+    }
+
+    fn fit_classifier(&mut self) {
         self.lda = None;
         let seen = self.seen();
-        let rest0: Vec<f64> =
-            self.featrec(G, 0).into_iter().flat_map(|r| r.rows()).map(|c| raw_features(&c, &seen)[NUM_FEATS - 1]).collect();
+        let rest0_covs: Vec<CovWindow> = self.featrec(G, 0).into_iter().flat_map(|r| r.rows()).collect();
         let moves: Vec<usize> = (0..G).filter(|&g| self.templates[g].is_some()).collect();
-        if rest0.is_empty() || moves.is_empty() || !moves.iter().all(|&g| self.feats.iter().any(|r| r.class == g && r.kind < 3)) {
+        if rest0_covs.is_empty() || moves.is_empty() || !moves.iter().all(|&g| self.feats.iter().any(|r| r.class == g && r.kind < 3)) {
             return;
         }
-        let rest_mlr = rest0.iter().sum::<f64>() / rest0.len() as f64;
-        let samples: Vec<(usize, [f64; NUM_FEATS])> = self
-            .feats
-            .iter()
-            .filter(|r| if r.class >= G { r.kind == 0 } else { self.templates[r.class].is_some() && (r.kind == 1 || r.kind == 2) })
-            .flat_map(|r| r.rows().map(move |c| (r.class, with_effort(raw_features(&c, &seen), rest_mlr))))
-            .collect();
+        let rest_mlr = rest0_covs.iter().map(|c| raw_features(c, &seen)[NUM_FEATS - 1]).sum::<f64>() / rest0_covs.len() as f64;
+        let mut samples: Vec<(usize, [f64; NUM_FEATS])> = Vec::new();
+        // Rest postures live at classes >= 3*G so each movement can hold up to
+        // three effort-tier prototypes (hard = g, half = g + G, faint = g + 2*G)
+        // without pooling cross-effort shift into within-class scatter Sw.
+        for r in &self.feats {
+            if r.class >= G && r.kind == 0 {
+                let cls = 3 * G + (r.class - G);
+                for c in r.rows() {
+                    samples.push((cls, with_effort(raw_features(&c, &seen), rest_mlr)));
+                }
+            }
+        }
+        for &g in &moves {
+            for kind in [1u8, 2] {
+                if let Some(r) = self.featrec(g, kind) {
+                    let cls = g + (kind as usize - 1) * G;
+                    for c in r.rows() {
+                        samples.push((cls, with_effort(raw_features(&c, &seen), rest_mlr)));
+                    }
+                }
+            }
+            // Faint / low-SNR prototype: clean windows from the faint hold when
+            // available; otherwise convex low-SNR mixes of medium/hard onto limp rest.
+            let faint_cls = g + 2 * G;
+            let mut faint_sub = Vec::new();
+            if let (Some(r), Some(t)) = (self.featrec(g, 3), self.templates[g].as_ref()) {
+                for (ri, c) in r.rows().enumerate() {
+                    let ok = self.data[g].faint.get(ri * FEAT_EVERY).is_none_or(|z| {
+                        dot(z, z, &seen).sqrt() >= FAINT_PROTO_MIN_Z && cosine(t, z, &seen) >= FAINT_PROTO_MIN_COS
+                    });
+                    if ok {
+                        faint_sub.push((faint_cls, with_effort(raw_features(&c, &seen), rest_mlr)));
+                    }
+                }
+            }
+            if faint_sub.len() >= 4 {
+                samples.extend(faint_sub);
+            } else if let Some(src_r) = self.featrec(g, 2).or_else(|| self.featrec(g, 1)) {
+                for (ri, c) in src_r.rows().enumerate() {
+                    let cr = &rest0_covs[(ri * 7 + g) % rest0_covs.len()];
+                    let mix: CovWindow = std::array::from_fn(|d| (1.0 - FAINT_SYNTH_MIX) * cr[d] + FAINT_SYNTH_MIX * c[d]);
+                    samples.push((faint_cls, with_effort(raw_features(&mix, &seen), rest_mlr)));
+                }
+            }
+        }
         self.lda = LdaModel::fit(&samples, LDA_SHRINK).map(|model| Lda { model, rest_mlr });
     }
 
@@ -1190,7 +1434,32 @@ impl<const G: usize> GestureControl<G> {
             self.x = self.z;
             self.stasis = self.blend_stasis();
             let feat = self.feat;
-            let raw = self.decode(&self.x, feat.as_ref(), &usable, true);
+            let raw = if lda {
+                self.last_gate = if let Some((g_sc, r_sc)) = feat.as_ref().and_then(|f| self.raw_scores(f)) {
+                    let s_alpha = 1.0 - (-1.0 / (SCORE_TAU_S * SAMPLE_RATE) as f64).exp();
+                    if !self.score_ready {
+                        self.score_ema = g_sc;
+                        self.rest_ema = r_sc;
+                        self.score_ready = true;
+                    } else {
+                        for (sm, &v) in self.score_ema.iter_mut().zip(&g_sc) {
+                            *sm = if !sm.is_finite() { v } else { *sm + (v - *sm) * s_alpha };
+                        }
+                        self.rest_ema = if !self.rest_ema.is_finite() { r_sc } else { self.rest_ema + (r_sc - self.rest_ema) * s_alpha };
+                    }
+                    self.gate_from_scores(&self.score_ema, self.rest_ema)
+                } else {
+                    [0.0; G]
+                };
+                let gate = self.last_gate;
+                std::array::from_fn(|g| {
+                    self.templates[g].as_ref().map_or(0.0, |t| (dot(t, &self.x, &usable) / dot(t, t, &usable).max(1e-9)).max(0.0) * gate[g])
+                })
+            } else {
+                self.last_gate = [1.0; G];
+                self.score_ready = false;
+                self.fit_all(&self.x, &usable)
+            };
             let singles = if lda {
                 self.decode(&self.x, feat.as_ref(), &usable, false)
             } else {
@@ -1203,16 +1472,7 @@ impl<const G: usize> GestureControl<G> {
             for (p, r) in self.singles.iter_mut().zip(singles) {
                 *p += (r - *p) * alpha;
             }
-            self.update_compound();
-            let decodable = self.decodable();
-            for g in 0..G {
-                if decodable[g] {
-                    self.update_active(g);
-                } else {
-                    self.active[g] = false;
-                    self.rising_t[g] = 0.0;
-                }
-            }
+            self.decide();
         }
         self.learn_compounds();
         if self.refit_due && !self.active.iter().any(|&a| a) {
@@ -1308,23 +1568,34 @@ impl<const G: usize> GestureControl<G> {
         let mut order: [usize; G] = std::array::from_fn(|g| g);
         order.sort_by(|&a, &b| self.power[b].total_cmp(&self.power[a]));
         let calibrated = |g: &usize| self.templates[*g].is_some();
+        // a driving leader anchors the pair, so a compound can't take over from it
+        let held = self.leader.filter(|&l| self.active[l]);
         // flexing and extending the same joint at once is no compound: the weaker one is crosstalk
-        let best = order.iter().copied().find(calibrated);
-        let runner = best.and_then(|b| order.iter().copied().filter(calibrated).find(|&g| self.axes[g].0 != self.axes[b].0));
+        let best = held.or_else(|| order.iter().copied().find(calibrated));
+        let seen = self.seen();
+        let distinct = |a: usize, b: usize| match (&self.templates[a], &self.templates[b]) {
+            (Some(x), Some(y)) => cosine(x, y, &seen) < COMPOUND_MAX_COS,
+            _ => false,
+        };
+        let runner = best.and_then(|b| {
+            order.iter().copied().filter(calibrated).find(|&g| self.axes[g].0 != self.axes[b].0 && distinct(g, b))
+        });
         let (Some(best), Some(runner)) = (best, runner) else {
             self.compound = None;
             self.compound_t = 0.0;
             return;
         };
+        let lda_ok = !self.lda_live(&self.usable())
+            || (self.power[runner] >= self.bands(runner).level * 1.5 && self.last_gate[runner] >= GATE_COMPOUND_MIN);
         if let Some((a, b)) = self.compound {
             let top_two = (a == best && b == runner) || (a == runner && b == best);
-            if top_two && self.stands_out(runner, best) >= COMPOUND_EXIT_SIGMAS {
+            if top_two && lda_ok && self.stands_out(runner, best) >= COMPOUND_EXIT_SIGMAS {
                 return;
             }
             self.compound = None;
             self.compound_t = 0.0;
         }
-        if self.stands_out(runner, best) >= COMPOUND_SIGMAS {
+        if lda_ok && self.stands_out(runner, best) >= COMPOUND_SIGMAS {
             self.compound_t += 1.0 / SAMPLE_RATE;
             if self.compound_t >= COMPOUND_COMMIT_S {
                 self.compound = Some((best, runner));
@@ -1334,15 +1605,58 @@ impl<const G: usize> GestureControl<G> {
         }
     }
 
-    /// The gestures allowed to drive this sample: the strongest, and its
+    /// Which gestures drive this sample, from the smoothed powers.
+    fn decide(&mut self) {
+        self.update_leader();
+        self.update_compound();
+        if self.held_off.iter().any(|&h| h) {
+            self.release_t += 1.0 / SAMPLE_RATE;
+        }
+        for g in 0..G {
+            self.above_t[g] = if self.power[g] > self.bands(g).rest_exit { self.above_t[g] + 1.0 / SAMPLE_RATE } else { 0.0 };
+            if self.held_off[g] && self.release_t >= RELEASE_S {
+                self.held_off[g] = false;
+            }
+        }
+        let decodable = self.decodable();
+        for g in 0..G {
+            if decodable[g] {
+                self.update_active(g);
+            } else {
+                self.active[g] = false;
+                self.rising_t[g] = 0.0;
+            }
+        }
+    }
+
+    /// The movement furthest past its noise floor leads, unless the leader is
+    /// driving: then another has to stay the strongest for SWITCH_S to take over.
+    fn update_leader(&mut self) {
+        let best = (0..G)
+            .filter(|&g| self.templates[g].is_some() && (self.active[g] || self.last_gate[g] >= GATE_COMMIT_MIN))
+            .max_by(|&a, &b| self.excess(a).total_cmp(&self.excess(b)));
+        match self.leader {
+            Some(l) if self.active[l] && best != Some(l) => {
+                self.switch_t += 1.0 / SAMPLE_RATE;
+                if self.switch_t >= SWITCH_S {
+                    self.leader = best;
+                    self.switch_t = 0.0;
+                }
+            }
+            Some(l) if self.active[l] => self.switch_t = 0.0,
+            _ => {
+                self.leader = best;
+                self.switch_t = 0.0;
+            }
+        }
+    }
+
+    /// The gestures allowed to drive this sample: the leader, and its
     /// compound partner if there is one.
     fn decodable(&self) -> [bool; G] {
         let mut ok = [false; G];
-        let best = (0..G)
-            .filter(|&g| self.templates[g].is_some())
-            .max_by(|&a, &b| self.excess(a).total_cmp(&self.excess(b)));
-        if let Some(best) = best {
-            ok[best] = true;
+        if let Some(l) = self.leader {
+            ok[l] = true;
         }
         if let Some((a, b)) = self.compound {
             ok[a] = true;
@@ -1387,7 +1701,8 @@ impl<const G: usize> GestureControl<G> {
             for b in (0..G).filter(|&b| b != a) {
                 let k = (fits.iter().map(|w| w[a] * w[b]).sum::<f64>() / saa).max(0.0);
                 let var = fits.iter().map(|w| (w[b] - k * w[a]).powi(2)).sum::<f64>() / (fits.len() - 1) as f64;
-                c[a][b] = (k, var.sqrt().max(COUPLING_MIN_SD));
+                let min_sd = if self.lda_on() { LDA_COUPLING_MIN_SD } else { COUPLING_MIN_SD };
+                c[a][b] = (k, var.sqrt().max(min_sd));
             }
         }
         self.coupling = c;
@@ -1402,24 +1717,65 @@ impl<const G: usize> GestureControl<G> {
         let b = self.bands(g);
         if self.active[g] {
             self.active[g] = p >= b.stasis;
+            self.active_t[g] += 1.0 / SAMPLE_RATE;
+            if !self.active[g] && self.active_t[g] >= RELEASE_MIN_S {
+                // let go: hold the others off for a moment
+                self.release_t = 0.0;
+                // one that has been past its buffer a while is under way, not a
+                // rebound: often the movement really meant, after a misreading
+                // that drove first
+                let fresh: [bool; G] = std::array::from_fn(|h| !self.active[h] && self.above_t[h] < UNDERWAY_S);
+                for h in (0..G).filter(|&h| h != g && fresh[h]) {
+                    self.held_off[h] = true;
+                    self.rising_t[h] = 0.0;
+                }
+            }
             return;
         }
-        self.rising_t[g] = if p > b.rest_exit { self.rising_t[g] + 1.0 / SAMPLE_RATE } else { 0.0 };
-        if self.rising_t[g] >= COMMIT_S {
+        self.active_t[g] = 0.0;
+        let backed = p > b.rest_exit && self.last_gate[g] >= GATE_COMMIT_MIN;
+        self.rising_t[g] = if backed { self.rising_t[g] + 1.0 / SAMPLE_RATE } else { 0.0 };
+        if self.rising_t[g] >= COMMIT_S && !self.held_off[g] {
             self.active[g] = true;
             self.rising_t[g] = 0.0;
         }
     }
 
     /// Speed (0..1, before gain) of an active gesture: from 0 at the buffer to
-    /// full at the level.
+    /// full at the half-strength hold's power (or the level, if higher).
     fn speed(&self, g: usize) -> f32 {
         let b = self.bands(g);
-        ((self.power[g] - b.rest_exit) / (b.level - b.rest_exit).max(1e-6)).clamp(0.0, 1.0) as f32
+        ((self.power[g] - b.rest_exit) / (b.full - b.rest_exit).max(1e-6)).clamp(0.0, 1.0) as f32
+    }
+
+    /// Each calibrated gesture's half-strength power as the live decoder reads
+    /// it (smoothed the same way), the median over its half-strength recording.
+    fn update_top(&mut self) {
+        let seen = self.seen();
+        let alpha = 1.0 - (-1.0 / (POWER_TAU_S * SAMPLE_RATE) as f64).exp();
+        for g in 0..G {
+            self.top[g] = 0.0;
+            if self.templates[g].is_none() || self.data[g].medium.is_empty() {
+                continue;
+            }
+            let fr = self.featrec(g, 2);
+            let mut p = 0.0;
+            let reads: Vec<f64> = self.data[g]
+                .medium
+                .iter()
+                .enumerate()
+                .map(|(i, z)| {
+                    let w = self.decode(z, self.feat_at(fr, i).as_ref(), &seen, true)[g];
+                    p = if i == 0 { w } else { p + (w - p) * alpha };
+                    p
+                })
+                .collect();
+            self.top[g] = percentile(reads, 0.5);
+        }
     }
 
     fn update_inputs(&mut self) {
-        self.inputs = [0.0; NUM_JOINTS];
+        let mut target = [0.0; NUM_JOINTS];
         let step = self.run.as_ref().map(|r| r.step);
         let moves: [bool; G] = std::array::from_fn(|g| match step {
             None => self.active[g],
@@ -1429,7 +1785,19 @@ impl<const G: usize> GestureControl<G> {
         });
         for g in (0..G).filter(|&g| moves[g]) {
             let (axis, dir) = self.axes[g];
-            self.inputs[axis] = (self.inputs[axis] + dir * self.speed(g) * self.gain).clamp(-1.0, 1.0);
+            target[axis] = (target[axis] + dir * self.speed(g) * self.gain).clamp(-1.0, 1.0);
+        }
+        self.target = target;
+        let rise = 1.0 - (-1.0 / (SPEED_RISE_S * SAMPLE_RATE)).exp();
+        let fall = 1.0 - (-1.0 / (SPEED_FALL_S * SAMPLE_RATE)).exp();
+        for (v, t) in self.inputs.iter_mut().zip(target) {
+            // speeding up in the same direction eases in; slowing, stopping or
+            // reversing eases out faster
+            let k = if t * *v >= 0.0 && t.abs() > v.abs() { rise } else { fall };
+            *v += (t - *v) * k;
+            if t == 0.0 && v.abs() < 1e-3 {
+                *v = 0.0;
+            }
         }
     }
 
@@ -1830,6 +2198,7 @@ impl<const G: usize> GestureControl<G> {
             self.templates = [None; G];
             self.data = std::array::from_fn(|_| GestureData::default());
             self.level = [LEVEL_MAX; G];
+            self.top = [0.0; G];
             self.report = [GestureReport::default(); G];
             self.compounds.clear();
             self.feats = vec![FeatRec { class: G, kind: 0, data: feats }];
@@ -2084,6 +2453,7 @@ impl<const G: usize> GestureControl<G> {
             self.level[g] = faint.clamp(lo, hi);
             self.report[g] = GestureReport { faint, isolation: on_top as f64 / fits.len().max(1) as f64, ..Default::default() };
         }
+        self.update_top();
     }
 
     /// A training trial ended: tally it and step the level. Two hits in a row
@@ -2324,8 +2694,8 @@ mod tests {
     fn assert_each_gesture_drives_its_axis<const G: usize>(gc: &mut GestureControl<G>, u: &mut User<G>) {
         for g in 0..G {
             u.hold(gc, g, 0.0, 1.0);
-            let level = gc.bands(g).level;
-            let inputs = u.hold(gc, g, level * 1.2, 1.5);
+            let full = gc.bands(g).full;
+            let inputs = u.hold(gc, g, full * 1.1, 1.5);
             let (axis, dir) = gc.axes()[g];
             assert!(inputs[axis] * dir > 0.5, "gesture {g}: axis {axis} input {inputs:?}");
             for (a, &v) in inputs.iter().enumerate() {
@@ -2357,6 +2727,20 @@ mod tests {
     }
 
     #[test]
+    fn each_channels_site_is_guessed_from_the_calibration() {
+        let mut u = User::digits(31);
+        // site s is where DIGIT_PATTERNS peaks for this movement
+        let home = |g: usize| if g < 6 { (g % 2) * 3 + g / 2 } else { g };
+        u.wiring = [5, 2, 7, 0, 3, 6, 1, 4];
+        assert_eq!(GestureControl::digits().channel_sites(), [None; NUM_CHANNELS], "nothing before calibration");
+        let (gc, u) = calibrated_with(GestureControl::digits(), u, false);
+        let sites = gc.channel_sites();
+        for c in 0..NUM_CHANNELS {
+            assert_eq!(sites[c].map(home), Some(u.wiring[c]), "CH{} guessed as {:?}: {sites:?}", c + 1, sites[c]);
+        }
+    }
+
+    #[test]
     fn a_raised_arm_is_not_read_as_a_gesture() {
         let (mut gc, mut u) = calibrated(User::new(13), false);
         for posture in [1, 2, 1, 0] {
@@ -2370,8 +2754,8 @@ mod tests {
         }
         // and a gesture still works with the arm held up
         u.posture = 2;
-        let level = gc.bands(3).level;
-        let inputs = u.hold(&mut gc, 3, level * 1.2, 1.5);
+        let full = gc.bands(3).full;
+        let inputs = u.hold(&mut gc, 3, full * 1.1, 1.5);
         assert!(inputs[1] < -0.5, "bicep curl reaches in with the arm up: {inputs:?}");
     }
 
@@ -2446,7 +2830,8 @@ mod tests {
                 a.step(&mut gc);
                 b.step(&mut restored);
                 u.rng = a.rng;
-                assert_eq!(gc.axis_inputs(), restored.axis_inputs());
+                let (a, b) = (gc.axis_inputs(), restored.axis_inputs());
+                assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-4), "{a:?} vs {b:?}");
             }
         }
     }
@@ -2533,14 +2918,40 @@ mod tests {
             gc.decodable()[b]
         };
         let line = |sigmas: f64| 0.2 + 0.05 * sigmas;
-        assert!(!hold(&mut gc, 1.0, line(1.5), 1.0), "within 2σ of its crosstalk: not a compound");
-        assert!(!hold(&mut gc, 1.0, line(2.5), 0.05), "a blip shorter than the commit doesn't join");
+        assert!(!hold(&mut gc, 1.0, line(2.5), 1.0), "within 3σ of its crosstalk: not a compound");
+        assert!(!hold(&mut gc, 1.0, line(3.5), 0.05), "a blip shorter than the commit doesn't join");
         assert!(!hold(&mut gc, 1.0, line(0.0), 0.2));
-        assert!(hold(&mut gc, 1.0, line(2.5), 0.2), "held past 2σ: joins");
-        assert!(hold(&mut gc, 1.0, line(1.5), 1.0), "dips to 1.5σ: still together");
+        assert!(hold(&mut gc, 1.0, line(3.5), 0.2), "held past 3σ: joins");
+        assert!(hold(&mut gc, 1.0, line(2.0), 1.0), "dips to 2σ: still together");
         // the two swap which is stronger: still the same pair
         assert!(hold(&mut gc, 0.9, 1.0, 0.5), "swapped order keeps the pair");
-        assert!(!hold(&mut gc, 1.0, line(0.5), 0.1), "under 1σ: leaves");
+        assert!(!hold(&mut gc, 1.0, line(1.0), 0.1), "under 1.5σ: leaves");
+    }
+
+    #[test]
+    fn a_driving_movement_keeps_the_arm_through_a_moments_crosstalk() {
+        let mut gc = GestureControl::digits();
+        // ring + little flex and extend: one axis, so never a compound
+        let (a, b) = (4, 5);
+        gc.templates[a] = Some([1.0; NUM_CHANNELS]);
+        gc.templates[b] = Some([1.0; NUM_CHANNELS]);
+        let hold = |gc: &mut GestureControl<NUM_DIGITS>, pa: f64, pb: f64, s: f32| {
+            for _ in 0..samples(s) {
+                gc.power[a] = pa;
+                gc.power[b] = pb;
+                gc.decide();
+            }
+            (gc.active[a], gc.active[b])
+        };
+        assert_eq!(hold(&mut gc, 0.6, 0.0, 0.15), (false, false), "not past the commit yet");
+        assert_eq!(hold(&mut gc, 0.6, 0.0, 0.2), (true, false), "held past the commit: drives");
+        assert_eq!(hold(&mut gc, 0.5, 0.7, 0.2), (true, false), "the other reads stronger for a moment: no twitch");
+        assert_eq!(hold(&mut gc, 0.6, 0.0, 0.2), (true, false));
+        assert_eq!(hold(&mut gc, 0.3, 0.7, 0.3), (false, false), "stronger for longer: takes the lead, then commits");
+        assert_eq!(hold(&mut gc, 0.3, 0.7, 0.2), (false, true));
+        // from rest, the strongest leads straight away
+        hold(&mut gc, 0.0, 0.0, 0.5);
+        assert_eq!(hold(&mut gc, 0.0, 0.6, 0.25), (false, true));
     }
 
     #[test]
@@ -2575,15 +2986,39 @@ mod tests {
     }
 
     #[test]
+    fn the_next_movement_starts_soon_after_letting_go() {
+        let (mut gc, mut u) = calibrated_with(GestureControl::digits(), User::digits(32), false);
+        let (first, next) = (3, 4);
+        u.hold(&mut gc, first, 0.0, 1.0);
+        let aim = gc.bands(first).full;
+        u.hold(&mut gc, first, aim, 1.5);
+        assert!(gc.active()[first]);
+        // let go of the first, then make the next straight away
+        while gc.active()[first] {
+            u.drive = [0.0; NUM_DIGITS];
+            u.step(&mut gc);
+        }
+        let aim = gc.bands(next).full;
+        let mut t = 0;
+        while !gc.active()[next] && t < samples(2.0) {
+            u.steer(next, aim, gc.powers()[next], 0.0);
+            u.step(&mut gc);
+            t += 1;
+        }
+        let ms = t as f32 / SAMPLE_RATE * 1000.0;
+        assert!(gc.active()[next] && ms <= RELEASE_S.max(COMMIT_S) * 1000.0 + 120.0, "took {ms} ms");
+    }
+
+    #[test]
     fn digit_array_flex_and_extend_drive_opposite_ways() {
         let (mut gc, mut u) = calibrated_with(GestureControl::digits(), User::digits(32), false);
         // thumb: gripper close then open; index: tip down then up; ring + little: base − then +
         for (flex, ext, axis) in [(0, 1, 3), (2, 3, 2), (4, 5, 0)] {
             u.hold(&mut gc, flex, 0.0, 1.0);
-            let aim = gc.bands(flex).level * 1.2;
+            let aim = gc.bands(flex).full * 1.1;
             let a = u.hold(&mut gc, flex, aim, 1.5)[axis];
             u.hold(&mut gc, ext, 0.0, 1.0);
-            let aim = gc.bands(ext).level * 1.2;
+            let aim = gc.bands(ext).full * 1.1;
             let b = u.hold(&mut gc, ext, aim, 1.5)[axis];
             assert!(a * b < 0.0 && a.abs() > 0.5 && b.abs() > 0.5, "axis {axis}: flex {a}, extend {b}");
         }
@@ -2598,6 +3033,107 @@ mod tests {
         restored.restore(bincode::deserialize(&bytes).unwrap());
         assert!(restored.calibrated());
         assert_eq!(restored.templates, gc.templates);
+        assert_eq!(restored.stasis_by.len(), gc.stasis_by.len(), "posture stasis rebuilt on restore");
+    }
+
+    #[test]
+    fn faint_contraction_over_unequal_channel_noise_stays_its_own_movement() {
+        // Mirrors live Cyton conditions where resting channel noise varies ~5x across
+        // channels and index extend is calibrated much stronger than pinky flex: a light
+        // index extend must still decode as index extend rather than pinky flex.
+        let mut gc = GestureControl::digits();
+        gc.learn_in_use = false;
+        let mut rng = 0x5eed_cafe_u32;
+        let rest_sd = [11.0f32, 4.0, 2.4, 2.4, 4.7, 4.4, 5.0, 2.7];
+        // Distinct spatial profiles across the 8 channels
+        let prof: [[f32; NUM_CHANNELS]; NUM_DIGITS] = [
+            [0.1, 0.0, 0.3, 1.0, 0.2, 0.1, 0.1, 0.2], // 0 thumb flex
+            [0.1, 0.0, 0.1, 0.2, 0.1, 0.2, 0.3, 1.0], // 1 thumb extend
+            [0.1, 0.0, 1.0, 0.3, 0.2, 0.1, 0.1, 0.1], // 2 index flex
+            [0.1, 0.0, 0.1, 0.1, 0.1, 1.0, 0.2, 0.8], // 3 index extend
+            [0.1, 0.0, 0.2, 0.1, 1.0, 0.1, 0.1, 0.1], // 4 ring+little flex
+            [0.1, 0.0, 0.1, 0.1, 0.1, 0.3, 1.0, 0.2], // 5 ring+little extend
+            [0.2, 1.0, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1], // 6 bicep
+            [1.0, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1], // 7 tricep
+        ];
+        // Strong movements (index extend = 3) calibrated much louder than pinky flex (= 4)
+        let hard_amp = [70.0f32, 45.0, 80.0, 150.0, 28.0, 55.0, 90.0, 120.0];
+        let mut env_sm = [0.0f32; NUM_CHANNELS];
+        let env_k = 1.0 - (-1.0 / (0.05 * SAMPLE_RATE)).exp();
+
+        let mut feed = |gc: &mut GestureControl<NUM_DIGITS>, g_opt: Option<(usize, f32)>| {
+            let mut raw = [0.0f32; NUM_CHANNELS];
+            for c in 0..NUM_CHANNELS {
+                raw[c] = rest_sd[c] * noise(&mut rng) as f32;
+            }
+            if let Some((g, amp)) = g_opt {
+                let common = noise(&mut rng) as f32;
+                for c in 0..NUM_CHANNELS {
+                    let indep = noise(&mut rng) as f32;
+                    raw[c] += amp * prof[g][c] * (0.65 * common + 0.76 * indep);
+                }
+            }
+            // CAR like the live pipeline
+            let mean = raw.iter().sum::<f32>() / NUM_CHANNELS as f32;
+            let filt: [f32; NUM_CHANNELS] = std::array::from_fn(|c| raw[c] - mean);
+            for c in 0..NUM_CHANNELS {
+                let rect = filt[c].abs() * std::f32::consts::FRAC_2_SQRT_PI;
+                env_sm[c] += (rect - env_sm[c]) * env_k;
+            }
+            gc.push_filtered(&filt);
+            gc.process(&env_sm, &[true; NUM_CHANNELS]);
+        };
+
+        for _ in 0..samples(1.0) { feed(&mut gc, None); }
+        // Record limp rest
+        let mut rec = Vec::new();
+        let mut feats = Vec::new();
+        for _ in 0..samples(4.0) {
+            feed(&mut gc, None);
+            rec.push(gc.envelope.map(f64::from));
+            gc.record_feats(rec.len() - 1, &mut feats);
+        }
+        let make_run = |step, rec, feats| Run {
+            step, phase: Phase::Record, ready: true, t: 0, good: 0, stuck: 0, rec, feats,
+            next: None, rests: POSTURES, calibrate: (0..NUM_DIGITS).collect(), train: Vec::new(),
+            train_after: false, trial: 0, hold: 0, holds: 0, streak: 0,
+        };
+        let mut run = make_run(Step::Rest(0), std::mem::take(&mut rec), std::mem::take(&mut feats));
+        gc.finish_rest(&mut run, 0);
+
+        for (kind_step, scale) in [(1u8, 1.0f32), (2, 0.5), (3, 0.12)] {
+            for g in 0..NUM_DIGITS {
+                for _ in 0..samples(0.5) { feed(&mut gc, None); }
+                let step = match kind_step { 1 => Step::Hard(g), 2 => Step::Medium(g), _ => Step::Faint(g) };
+                for _ in 0..samples(3.0) {
+                    feed(&mut gc, Some((g, hard_amp[g] * scale)));
+                    rec.push(gc.z);
+                    gc.record_feats(rec.len() - 1, &mut feats);
+                }
+                let mut r = make_run(step, std::mem::take(&mut rec), std::mem::take(&mut feats));
+                gc.finish_recording(&mut r);
+            }
+        }
+        let all: Vec<usize> = (0..NUM_DIGITS).collect();
+        gc.finalize(&all);
+        gc.update_stasis();
+        gc.update_coupling();
+        gc.update_top();
+        gc.reset_state();
+
+        for _ in 0..samples(1.0) { feed(&mut gc, None); }
+        let mut idx_on = 0usize;
+        let mut wrong_on = 0usize;
+        for i in 0..samples(2.0) {
+            // Light index extend (18 uV: far below pinky's 28 uV hard hold)
+            feed(&mut gc, Some((3, 18.0)));
+            if i >= samples(0.5) {
+                let act = gc.active();
+                if act[3] { idx_on += 1; }
+                if (0..NUM_DIGITS).any(|h| h != 3 && act[h]) { wrong_on += 1; }
+            }
+        }
+        assert!(idx_on > samples(1.0) as usize && wrong_on == 0, "idx_on={idx_on}, wrong_on={wrong_on}");
     }
 
     #[test]

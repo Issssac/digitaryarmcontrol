@@ -4,6 +4,7 @@ mod arm;
 mod emg;
 mod reach;
 mod render;
+mod trace;
 mod world;
 
 use glam::Vec3;
@@ -19,7 +20,7 @@ use emg::{
 use reach::Reach;
 use render::{camera::OrbitCamera, Renderer};
 use serde::{Deserialize, Serialize};
-use world::World;
+use world::{Game, World};
 
 const TRAIL_MAX: usize = 1500;
 const TRAIL_MIN_STEP: f32 = 0.003;
@@ -134,7 +135,11 @@ impl App {
         Ok(App {
             renderer: Renderer::new(canvas)?,
             camera: OrbitCamera::default(),
-            arm: Arm::new(),
+            arm: {
+                let mut arm = Arm::new();
+                arm.reset(); // the rest pose
+                arm
+            },
             world: World::new(),
             manual: [0.0; NUM_JOINTS],
             use_emg: false,
@@ -174,7 +179,7 @@ impl App {
         } else {
             self.drive(dt);
         }
-        self.world.step(self.arm.frames().tool, self.arm.angle(3));
+        self.world.step(self.arm.frames().tool, self.arm.angle(3), dt);
 
         let ee = self.arm.end_effector();
         if self.trail.last().map_or(true, |p| p.distance(ee) > TRAIL_MIN_STEP) {
@@ -308,7 +313,30 @@ impl App {
         self.arm.end_effector().to_array().to_vec()
     }
 
-    /// Home pose, box back on the table, trail cleared.
+    /// Pick up the box (false) or trace a shape (true). Starts the game afresh.
+    pub fn set_trace_game(&mut self, trace: bool) {
+        self.world.set_game(if trace { Game::Trace } else { Game::Pick });
+        self.trail.clear();
+    }
+
+    /// The next shape to trace, untraced.
+    pub fn next_shape(&mut self) {
+        self.world.next_shape();
+        self.trail.clear();
+    }
+
+    pub fn shape_names(&self) -> Vec<String> {
+        trace::SHAPES.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// [trace game (0/1), shape, share traced 0..1, seconds, finished (0/1)].
+    pub fn game_status(&self) -> Vec<f32> {
+        let t = self.world.trace();
+        let trace = self.world.game() == Game::Trace;
+        vec![trace as u8 as f32, t.shape() as f32, t.progress(), t.elapsed(), t.finished() as u8 as f32]
+    }
+
+    /// Rest pose, box back on the table (or the outline untraced), trail cleared.
     pub fn reset(&mut self) {
         self.arm.reset();
         self.gripper_target = GRIPPER_CLOSED;
@@ -611,12 +639,12 @@ impl App {
         active!(self, c => c.axis_inputs()).to_vec()
     }
 
-    /// Per gesture: [stasis, rest exit, level (full speed)].
+    /// Per gesture: [stasis, rest exit, level, full (full speed)].
     pub fn gesture_bands(&self) -> Vec<f32> {
         active!(self, c => (0..c.axes().len())
             .flat_map(|g| {
                 let b = c.bands(g);
-                [b.stasis, b.rest_exit, b.level].map(|v| v as f32)
+                [b.stasis, b.rest_exit, b.level, b.full].map(|v| v as f32)
             })
             .collect())
     }
@@ -667,6 +695,12 @@ impl App {
     /// Per channel: the gesture whose pattern leans on it most, -1 if none.
     pub fn channel_gestures(&self) -> Vec<i32> {
         active!(self, c => c.channel_gestures()).iter().map(|g| g.map_or(-1, |g| g as i32)).collect()
+    }
+
+    /// Per channel: the movement whose muscle it most likely sits over (one
+    /// channel per movement), -1 if none or before calibration.
+    pub fn channel_sites(&self) -> Vec<i32> {
+        active!(self, c => c.channel_sites()).iter().map(|g| g.map_or(-1, |g| g as i32)).collect()
     }
 }
 

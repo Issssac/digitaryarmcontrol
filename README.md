@@ -43,15 +43,23 @@ Tests (parser, filters, pipeline, kinematics): `cargo test`
   it stops where you let go, and EMG and drift leave it alone. To pick up the box,
   open it, bring the tool point to the box and close it; opening it again drops the
   box. The arm won't lower the tool point into the desk.
+- **Game** (button at the bottom of the panel): *pick up box*, as above, or *trace
+  shape*: a square, triangle or circle stands upright in front of the arm, and you
+  run the gripper tip along it. Each stretch turns green as the tip passes within
+  1.5 cm of it; the clock starts at the first one and stops when the outline is
+  done. **Next shape** moves on; **Reset** starts the same shape again.
+- **Reset** puts the arm in its rest pose (upper arm leaning back 20°, elbow at 140°,
+  so the gripper points down in front with the weight over the base), the box back
+  on the desk and the shape untraced. The page starts in this pose too.
 - **CONNECT EMG**: pick the Cyton dongle's COM port. The page resets the board,
   configures all 8 channels for EMG (gain 24, bias on, SRB2 on for the single-row
   cable), starts streaming and hands the arm joints to EMG. Disconnecting goes back
   to manual mode. Below it, two charts show packets/s (dashed line: the expected
   250) and dropped packets over the last 10 s; hover for a point's value.
 - **Simulate**: generates a fake Cyton byte stream (DC offsets, 60 Hz hum, noise)
-  that goes through the real parser and filters. Under muscle pairs, holding a joint
-  key or button performs that axis's gesture (A/D base, W/S reach out/in, F/R elbow,
-  E grip), so you can try calibration with no hardware.
+  that goes through the real parser and filters, so you can try calibration with no
+  hardware: the simulated person plays along with the coach. Outside calibration the
+  joint keys and buttons move the arm directly, as in manual mode.
 - **Gain** (next to the joint buttons, muscle pairs only): how far a gesture
   drives its axis.
 
@@ -91,8 +99,8 @@ better spot. Recalibrate after moving it.
 1. Plug in the dongle (switch on **GPIO6**), turn the Cyton on (**PC** position).
 2. Connect, then check that **Packets/s ≈ 250** and the channel bars sit near zero at rest.
 3. Click **Calibrate + train** under Calibration (about 6 minutes plus however long
-   you take to get into position). It opens on the electrode guide; **Electrodes are
-   set up** continues. A guide over the 3D view then walks through each step. Every
+   you take to get into position); the placement diagram is its own button,
+   **Electrode guide**. A guide over the 3D view walks through each step. Every
    step holds on **Press Space when you're ready** (or the Ready button), counts down
    3-2-1, then records, with a progress bar at the bottom and audio cues:
    - **Rest, three positions** (10 s each, with a profile drawing of each): forearm
@@ -221,7 +229,7 @@ the right finger ("isolated"), training hits, and the final faint level.
 again.
 
 **Drift ON / OFF** (button at the bottom of the panel, on by default): under EMG control, once no
-joint has had a command for 1.5 s, the arm eases back to the home pose at up to 6°/s.
+joint has had a command for 1.5 s, the arm eases back to the rest pose at up to 6°/s.
 A joint you're holding still doesn't drift while you drive another one, and nothing
 drifts while the real arm is engaged.
 
@@ -264,8 +272,16 @@ calibration finishes.
 
 ![Electrode placement and Cyton wiring](www/electrodes.svg)
 
-The same diagram is in the app under **Calibration → Electrode guide**, and it's the
-first page of **Calibrate + train**.
+The same diagram is in the app under **Calibration → Electrode guide**.
+
+For the digit array, any electrode can go on any site. The channel panel names no
+sites until a calibration has run; then each channel shows the site it's most
+likely on (≈ Flexors · middle, say). For each channel the decoder compares how
+much each movement's hard hold moves it against how much the other holds do
+(taking out the channel's own gain and noise, and how hard each hold was), then
+matches channels to sites one to one. The guesses are saved with the run in
+`result.json` (`channelSites`). They're guesses: forearm muscles overlap, so the
+upper-arm channels are the surest.
 
 The Cyton's silkscreen labels both header rows N1P…N8P. The **bottom** row is each
 channel's negative input, the **top** row its positive input. The app always uses a
@@ -296,12 +312,15 @@ the common average, and read as zero.
   mix of the calibrated gesture patterns (NNLS). Each gesture's weight is its
   power: 0 at rest, 1 at the ceiling.
 - A gesture drives its axis once its power passes a buffer above its noise floor
-  for 0.1 s, and keeps driving until it drops back to the floor. Speed grows to
+  for 0.2 s, and keeps driving until it drops back to the floor. Speed grows to
   full at its level, which training tunes.
-- **Up to two gestures at once (compound movements).** The strongest gesture always
-  counts. The runner-up joins it once its power has stayed more than 2 standard
-  deviations above what the strongest one's crosstalk would put on it for 0.1 s,
-  and the pair holds until the weaker of the two drops under 1 standard deviation
+- **One movement leads.** The gesture furthest past its noise floor leads, but
+  once it's driving, another has to stay the strongest for 0.25 s to take over,
+  so a moment's crosstalk doesn't twitch the arm into a different movement.
+- **Up to two gestures at once (compound movements).** The leader always
+  counts. The runner-up joins it once its power has stayed more than 3 standard
+  deviations above what the leader's crosstalk would put on it for 0.1 s,
+  and the pair holds until the weaker of the two drops under 1.5 standard deviations
   (whichever is stronger by then). That coupling, a slope and the scatter around it
   for every pair, is learned from each gesture's hard, half-strength and faint
   recordings, smoothed the way the live decoder smooths, so a gesture that leaks
@@ -343,7 +362,8 @@ from about 42 µV down to 2–4 µV.
 
 ```
 src/arm.rs            RoArm-M2-S joint chain (Waveshare URDF), limits, velocity integration, desk stop
-src/world.rs          desk and box: open/close the gripper on it to pick it up
+src/world.rs          desk and the game: the box (open/close the gripper on it to pick it up) or a shape
+src/trace.rs          trace game: upright outlines, what's traced, the clock
 src/render/           WebGL2 renderer, meshes, orbit camera, arm → parts
 src/emg/cyton.rs      33-byte packet parser (resync, drop counting, µV scaling)
 src/emg/filter.rs     biquads

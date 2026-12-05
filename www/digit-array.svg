@@ -14,68 +14,68 @@
   </defs>
   <rect width="1320" height="730" fill="#1a1c21"/>
   <text x="30" y="42" font-size="20" font-weight="600" fill="#e3e6eb">Digit array · right arm · 8 electrodes + REF + BIAS</text>
-  <text x="30" y="64" font-size="12.5" fill="#8b919c">One electrode per channel on the muscle belly, all measured against one REF electrode on the elbow bone, plus BIAS on the wrist bone. Mirror everything for the left arm.</text>
+  <text x="30" y="64" font-size="12.5" fill="#8b919c">One electrode on each muscle belly, any channel on any site (calibration works out which is which), all against one REF on the elbow bone, plus BIAS on the wrist bone. Mirror for the left arm.</text>
   <text x="230" y="92" font-size="11" font-weight="600" letter-spacing="1" fill="#8b919c" text-anchor="middle">FRONT · PALM FORWARD</text>
   <g transform="translate(230 110)"><use href="#arm" xlink:href="#arm" fill="#2c3038" stroke="#4a505c" stroke-width="1.5"/></g>
   <text x="560" y="92" font-size="11" font-weight="600" letter-spacing="1" fill="#8b919c" text-anchor="middle">BACK</text>
   <g transform="translate(560 110) scale(-1 1)"><use href="#arm" xlink:href="#arm" fill="#2c3038" stroke="#4a505c" stroke-width="1.5"/></g>
   <use href="#el" xlink:href="#el" x="207" y="453" stroke="#ff9f43"/>
-  <text x="164" y="457.0" font-size="12.5" font-weight="700" fill="#ff9f43" text-anchor="end">CH1</text>
+  <text x="164" y="457.0" font-size="12.5" font-weight="700" fill="#ff9f43" text-anchor="end">thumb side</text>
   <use href="#el" xlink:href="#el" x="230" y="441" stroke="#ffd166"/>
-  <text x="231" y="420" font-size="12.5" font-weight="700" fill="#ffd166" text-anchor="middle">CH2</text>
+  <text x="231" y="420" font-size="12.5" font-weight="700" fill="#ffd166" text-anchor="middle">middle</text>
   <use href="#el" xlink:href="#el" x="252" y="449" stroke="#3ddc97"/>
-  <text x="292" y="453.0" font-size="12.5" font-weight="700" fill="#3ddc97" text-anchor="start">CH3</text>
+  <text x="292" y="453.0" font-size="12.5" font-weight="700" fill="#3ddc97" text-anchor="start">little side</text>
   <use href="#el" xlink:href="#el" x="583" y="503" stroke="#ff9f43"/>
-  <text x="622" y="507.0" font-size="12.5" font-weight="700" fill="#ff9f43" text-anchor="start">CH4</text>
+  <text x="622" y="507.0" font-size="12.5" font-weight="700" fill="#ff9f43" text-anchor="start">thumb side</text>
   <use href="#el" xlink:href="#el" x="562" y="445" stroke="#ffd166"/>
-  <text x="602" y="449.0" font-size="12.5" font-weight="700" fill="#ffd166" text-anchor="start">CH5</text>
+  <text x="602" y="449.0" font-size="12.5" font-weight="700" fill="#ffd166" text-anchor="start">middle</text>
   <use href="#el" xlink:href="#el" x="539" y="453" stroke="#3ddc97"/>
-  <text x="496" y="457.0" font-size="12.5" font-weight="700" fill="#3ddc97" text-anchor="end">CH6</text>
+  <text x="496" y="457.0" font-size="12.5" font-weight="700" fill="#3ddc97" text-anchor="end">little side</text>
   <use href="#el" xlink:href="#el" x="228" y="268" stroke="#4da3ff"/>
-  <text x="184" y="272.0" font-size="12.5" font-weight="700" fill="#4da3ff" text-anchor="end">CH7</text>
+  <text x="184" y="272.0" font-size="12.5" font-weight="700" fill="#4da3ff" text-anchor="end">biceps</text>
   <use href="#el" xlink:href="#el" x="560" y="258" stroke="#b48cff"/>
-  <text x="600" y="262.0" font-size="12.5" font-weight="700" fill="#b48cff" text-anchor="start">CH8</text>
+  <text x="600" y="262.0" font-size="12.5" font-weight="700" fill="#b48cff" text-anchor="start">triceps</text>
   <use href="#el" xlink:href="#el" x="530" y="372" stroke="#e3e6eb"/>
   <text x="482" y="376" font-size="12.5" font-weight="700" fill="#e3e6eb" text-anchor="end">REF</text>
   <text x="482" y="391" font-size="11" fill="#8b919c" text-anchor="end">elbow bone</text>
   <use href="#el" xlink:href="#el" x="536" y="546" stroke="#e3e6eb"/>
   <text x="488" y="550" font-size="12.5" font-weight="700" fill="#e3e6eb" text-anchor="end">BIAS</text>
   <text x="488" y="565" font-size="11" fill="#8b919c" text-anchor="end">wrist bone, little-finger side</text>
-  <text x="760" y="92" font-size="11" font-weight="600" letter-spacing="1" fill="#8b919c">CHANNEL · SITE · WHAT IT DRIVES</text>
+  <text x="760" y="92" font-size="11" font-weight="600" letter-spacing="1" fill="#8b919c">SITE · THE MOVEMENT ITS MUSCLE MAKES</text>
   <rect x="760" y="96" width="6" height="40" rx="2" fill="#ff9f43"/>
-  <text x="776" y="110" font-size="13.5" font-weight="600" fill="#e3e6eb">CH1 · Flexors · thumb side</text>
+  <text x="776" y="110" font-size="13.5" font-weight="600" fill="#e3e6eb">Flexors · thumb side</text>
   <text x="776" y="126" font-size="11.5" fill="#8b919c">palm side, a third of the way down from the elbow, toward the thumb edge</text>
   <text x="776" y="141" font-size="11.5" fill="#ff9f43">Thumb flex → gripper close</text>
   <rect x="760" y="152" width="6" height="40" rx="2" fill="#ffd166"/>
-  <text x="776" y="166" font-size="13.5" font-weight="600" fill="#e3e6eb">CH2 · Flexors · middle</text>
+  <text x="776" y="166" font-size="13.5" font-weight="600" fill="#e3e6eb">Flexors · middle</text>
   <text x="776" y="182" font-size="11.5" fill="#8b919c">palm side, centre of the forearm, a third of the way down</text>
   <text x="776" y="197" font-size="11.5" fill="#ffd166">Index flex → tip down</text>
   <rect x="760" y="208" width="6" height="40" rx="2" fill="#3ddc97"/>
-  <text x="776" y="222" font-size="13.5" font-weight="600" fill="#e3e6eb">CH3 · Flexors · little side</text>
+  <text x="776" y="222" font-size="13.5" font-weight="600" fill="#e3e6eb">Flexors · little side</text>
   <text x="776" y="238" font-size="11.5" fill="#8b919c">palm side, toward the little-finger edge, a third of the way down</text>
   <text x="776" y="253" font-size="11.5" fill="#3ddc97">Ring + little flex → base −</text>
   <rect x="760" y="264" width="6" height="40" rx="2" fill="#ff9f43"/>
-  <text x="776" y="278" font-size="13.5" font-weight="600" fill="#e3e6eb">CH4 · Extensors · thumb side</text>
+  <text x="776" y="278" font-size="13.5" font-weight="600" fill="#e3e6eb">Extensors · thumb side</text>
   <text x="776" y="294" font-size="11.5" fill="#8b919c">back of the forearm, lower half, toward the thumb edge</text>
   <text x="776" y="309" font-size="11.5" fill="#ff9f43">Thumb extend → gripper open</text>
   <rect x="760" y="320" width="6" height="40" rx="2" fill="#ffd166"/>
-  <text x="776" y="334" font-size="13.5" font-weight="600" fill="#e3e6eb">CH5 · Extensors · middle</text>
+  <text x="776" y="334" font-size="13.5" font-weight="600" fill="#e3e6eb">Extensors · middle</text>
   <text x="776" y="350" font-size="11.5" fill="#8b919c">back of the forearm, centre, a third of the way down</text>
   <text x="776" y="365" font-size="11.5" fill="#ffd166">Index extend → tip up</text>
   <rect x="760" y="376" width="6" height="40" rx="2" fill="#3ddc97"/>
-  <text x="776" y="390" font-size="13.5" font-weight="600" fill="#e3e6eb">CH6 · Extensors · little side</text>
+  <text x="776" y="390" font-size="13.5" font-weight="600" fill="#e3e6eb">Extensors · little side</text>
   <text x="776" y="406" font-size="11.5" fill="#8b919c">back of the forearm, toward the little-finger edge, a third of the way down</text>
   <text x="776" y="421" font-size="11.5" fill="#3ddc97">Ring + little extend → base +</text>
   <rect x="760" y="432" width="6" height="40" rx="2" fill="#4da3ff"/>
-  <text x="776" y="446" font-size="13.5" font-weight="600" fill="#e3e6eb">CH7 · Biceps</text>
+  <text x="776" y="446" font-size="13.5" font-weight="600" fill="#e3e6eb">Biceps</text>
   <text x="776" y="462" font-size="11.5" fill="#8b919c">front of the upper arm, centre of the biceps belly</text>
   <text x="776" y="477" font-size="11.5" fill="#4da3ff">Bicep → reach in</text>
   <rect x="760" y="488" width="6" height="40" rx="2" fill="#b48cff"/>
-  <text x="776" y="502" font-size="13.5" font-weight="600" fill="#e3e6eb">CH8 · Triceps</text>
+  <text x="776" y="502" font-size="13.5" font-weight="600" fill="#e3e6eb">Triceps</text>
   <text x="776" y="518" font-size="11.5" fill="#8b919c">back of the upper arm, centre of the triceps</text>
   <text x="776" y="533" font-size="11.5" fill="#b48cff">Tricep → reach out</text>
   <text x="760" y="564" font-size="11" font-weight="600" letter-spacing="1" fill="#8b919c">CYTON WIRING</text>
-  <text x="760" y="584" font-size="12" fill="#c9ced6">Each channel's electrode → that channel's bottom pin (N). Top row (P) stays empty.</text>
+  <text x="760" y="584" font-size="12" fill="#c9ced6">Each electrode → the bottom pin (N) of any channel, one per channel. Top row (P) stays empty.</text>
   <text x="760" y="601" font-size="12" fill="#c9ced6">REF (elbow bone) → bottom SRB pin. BIAS (wrist bone) → bottom BIAS pin.</text>
   <text x="760" y="618" font-size="12" fill="#c9ced6">Connecting from the page turns SRB2 on, so every channel is measured against REF;</text>
   <text x="760" y="635" font-size="12" fill="#c9ced6">the channel average is subtracted to cancel the hum REF puts on all of them.</text>

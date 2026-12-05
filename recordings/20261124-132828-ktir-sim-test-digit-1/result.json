@@ -1,0 +1,10 @@
+{
+ "outcome": "page closed",
+ "endedAt": "2026-11-24T21:31:28.364Z",
+ "decoded": {
+  "bytes": 0,
+  "packets": 0,
+  "dropped": 0,
+  "labelled": true
+ }
+}

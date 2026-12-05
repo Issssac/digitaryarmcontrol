@@ -16,6 +16,12 @@
         <div class="where"></div>
         <div class="conf"><div></div></div>
       </div>
+      <!-- trace game: the shape, how much is traced, and the time -->
+      <div id="game-hud" hidden>
+        <div class="what"></div>
+        <div class="where"></div>
+        <div class="conf"><div></div></div>
+      </div>
       <div id="error" hidden></div>
 
       <!-- joint control: hold + or − to move; the angle above, and the real arm's while engaged -->
@@ -117,7 +123,7 @@
 
       <section>
         <h2>Calibration</h2>
-        <p class="hint digit-only">CH1–3 finger flexors, CH4–6 finger extensors (thumb side → little side), CH7 biceps, CH8 triceps, one electrode each against REF on the elbow bone. Thumb → gripper, index → tip, ring + little → base, bicep / tricep → reach.</p>
+        <p class="hint digit-only">One electrode on each site in the Electrode guide, any channel on any site, against REF on the elbow bone. After calibration each channel shows the site it's most likely on. Thumb → gripper, index → tip, ring + little → base, bicep / tricep → reach.</p>
         <div class="row">
           <button id="gcal" class="primary" title="Rest in three positions, each movement strong → half → faint, then training (about 6 minutes)">Calibrate + train</button>
           <button id="gtrain" title="Practise every movement again: the level steps down as you get consistent">Train only</button>
@@ -135,8 +141,12 @@
       <section>
         <div class="row">
           <button id="drift" class="active" aria-pressed="true" title="Under EMG, once no joint has moved for 1.5 s the arm eases back home (never while the real arm is engaged)">Drift ON</button>
-          <button id="reset" title="Arm to its home pose, box back on the table">Reset</button>
+          <button id="reset" title="Arm to its rest pose (leaning back, folded forward), box back on the table or the shape untraced">Reset</button>
           <button id="clear-trail">Clear trail</button>
+        </div>
+        <div class="row">
+          <button id="game" title="Pick up the box, or trace a shape standing in front of the arm">Game: pick up box</button>
+          <button id="next-shape" hidden title="Trace the next shape">Next shape</button>
         </div>
       </section>
     </aside>
@@ -145,12 +155,7 @@
   <div id="guide" hidden>
     <figure>
       <img id="guide-img" src="electrodes.svg" alt="Electrode placement on the arm and wiring to the Cyton pin header">
-      <figcaption id="guide-caption">Click anywhere or press Esc to close</figcaption>
-      <!-- shown when the guide opens as the first page of a calibration -->
-      <div id="guide-gate" hidden>
-        <button id="guide-cancel">Cancel</button>
-        <button id="guide-ready" class="primary">Electrodes are set up</button>
-      </div>
+      <figcaption>Click anywhere or press Esc to close</figcaption>
     </figure>
   </div>
   <!-- asked before every calibration run: names its recording (recordings/<time>-<name>/) -->

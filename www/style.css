@@ -66,6 +66,18 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 #intent.active { border-color: #1f6577; }
 #intent.active .what { color: var(--accent); }
 #intent.active .conf div { background: var(--accent); }
+#game-hud {
+  position: absolute; left: 50%; top: 14px; transform: translateX(-50%); min-width: 260px; padding: 10px 14px;
+  background: #15171cd9; border: 1px solid var(--line); border-radius: 10px; pointer-events: none; text-align: center;
+}
+#game-hud[hidden] { display: none; }
+#game-hud .what { font-size: 18px; font-weight: 650; color: #f28cd9; }
+#game-hud .where { margin-top: 2px; color: var(--muted); font-size: 12px; }
+#game-hud .conf { height: 4px; margin-top: 8px; background: var(--line); border-radius: 2px; overflow: hidden; }
+#game-hud .conf div { height: 100%; width: 0; background: #f28cd9; }
+#game-hud.done { border-color: #2f7a45; }
+#game-hud.done .what { color: #54e374; }
+#game-hud.done .conf div { background: #54e374; }
 #error {
   position: absolute; inset: 0; display: grid; place-items: center;
   padding: 2rem; background: #000c; color: var(--bad); font-size: 15px; text-align: center;
@@ -296,11 +308,6 @@ body.digit .muscle-only, body:not(.digit) .digit-only { display: none; }
 #guide figure { margin: 0; text-align: center; }
 #guide img { display: block; max-width: 96vw; max-height: 90vh; border-radius: 10px; box-shadow: 0 10px 40px #000a; }
 #guide figcaption { margin-top: 8px; color: var(--muted); font-size: 12px; }
-#guide.gate { cursor: default; }
-#guide.gate figcaption { color: var(--text); font-size: 14px; }
-#guide-gate { display: flex; justify-content: center; gap: 10px; margin-top: 12px; }
-#guide-gate[hidden] { display: none; }
-#guide-gate button { padding: 8px 22px; font-size: 14px; }
 
 /* run name: asked before every calibration run */
 #run-name { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; width: min(420px, 92vw); box-shadow: 0 10px 40px #000a; }

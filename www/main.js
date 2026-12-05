@@ -33,12 +33,19 @@ const SIM_LEVEL = 0.7;
 const SIM_PULSE = 0.5;
 const UI_INTERVAL_MS = 66;
 
-// Digit array (see digit-array.svg): eight electrodes against a shared REF. CH1–3 on the finger
-// flexors and CH4–6 on the finger extensors, each from the thumb side to the
-// little-finger side, CH7 on the biceps, CH8 on the triceps. Movements in the
-// decoder's order (DIGIT_AXES in gesture.rs for the axis each drives).
+// Digit array (see digit-array.svg): eight electrodes against a shared REF, on
+// the finger flexors and extensors (thumb side, middle, little-finger side), the
+// biceps and the triceps, any channel on any site. Movements in the decoder's
+// order (DIGIT_AXES in gesture.rs for the axis each drives).
 const DIGIT_SITES = ['Flexors · thumb side', 'Flexors · middle', 'Flexors · little side',
   'Extensors · thumb side', 'Extensors · middle', 'Extensors · little side', 'Biceps', 'Triceps'];
+/** The site over the muscle that makes digit movement g. */
+const siteOfMove = (g) => (g < 6 ? DIGIT_SITES[(g % 2) * 3 + (g >> 1)] : DIGIT_SITES[g]);
+/**
+ * Per channel: the site calibration guesses it's on (one channel per site, from
+ * how much more each movement moves it than the others do); null before calibration.
+ */
+const guessSites = () => [...app.channel_sites()].map((g) => (isDigit() && g >= 0 ? siteOfMove(g) : null));
 const DIGITS = [
   { short: 'Thumb flex', cue: 'Flex your thumb', how: 'bend the thumb tip in toward your palm' },
   { short: 'Thumb extend', cue: 'Lift your thumb out', how: 'straighten the thumb back, away from the palm' },
@@ -144,14 +151,13 @@ function setSource(src) {
   $('source-hint').textContent = src !== 'emg'
     ? ''
     : isDigit()
-      ? 'Arm follows the digit array: thumb flex/extend closes/opens the gripper, index flex/extend tips it down/up, ring + little flex/extend turn the base, bicep/tricep reach in/out. With Simulate on: A/D base, W/S reach out/in, F/R tip, Q/E gripper (Shift = full).'
-      : 'Arm follows your gestures: wrist back/curl aim the elbow, tricep/bicep reach out/in along the gripper, and it closes while you grip. With Simulate on: A/D base, W/S reach out/in, F/R elbow, E grip (Shift = full).';
+      ? 'Arm follows the digit array: thumb flex/extend closes/opens the gripper, index flex/extend tips it down/up, ring + little flex/extend turn the base, bicep/tricep reach in/out. With Simulate on, the keys and buttons move the arm directly: A/D base, W/S reach out/in, F/R tip, Q/E gripper.'
+      : 'Arm follows your gestures: wrist back/curl aim the elbow, tricep/bicep reach out/in along the gripper, and it closes while you grip. With Simulate on, the keys and buttons move the arm directly: A/D base, W/S reach out/in, F/R elbow, Q/E gripper.';
 }
 
 // ---- keyboard --------------------------------------------------------------
 
 const held = new Set();
-let shift = false;
 const ALL_KEYS = KEYS.flat();
 
 // Space is the emergency stop, wherever focus is. Captured and cancelled on both
@@ -169,7 +175,6 @@ addEventListener('keyup', (e) => {
 }, { capture: true });
 
 addEventListener('keydown', (e) => {
-  shift = e.shiftKey;
   if (e.ctrlKey || e.metaKey || e.altKey || ['SELECT', 'INPUT'].includes(e.target.tagName)) return;
   const k = e.key.toLowerCase();
   if (['1', '2', '3'].includes(k)) simPosture = Number(k) - 1; // simulated arm posture
@@ -179,7 +184,6 @@ addEventListener('keydown', (e) => {
   }
 });
 addEventListener('keyup', (e) => {
-  shift = e.shiftKey;
   held.delete(e.key.toLowerCase());
 });
 addEventListener('blur', () => held.clear());
@@ -199,7 +203,7 @@ function driveGripper() {
 // ---- joint buttons -----------------------------------------------------------
 // A column per joint: its angle, the real arm's while engaged, then + over −.
 // Holding a button is holding its key, so buttons and keys share one path
-// (and with Simulate on, the arm buttons fake contractions like the keys do).
+// (with Simulate on too: they move the arm directly, as in manual mode).
 
 const joints = names.map((name, j) => {
   const col = document.createElement('div');
@@ -234,6 +238,38 @@ for (const b of $('jgrid').querySelectorAll('.jbtn')) {
 }
 
 $('reset').onclick = () => app.reset();
+
+// ---- game: pick up the box, or trace a shape standing in front of the arm ----
+
+const SHAPE_NAMES = app.shape_names();
+let traceGame = false;
+function setTraceGame(on) {
+  traceGame = on;
+  app.set_trace_game(on);
+  $('game').textContent = on ? 'Game: trace shape' : 'Game: pick up box';
+  $('game').classList.toggle('active', on);
+  $('next-shape').hidden = !on;
+  try { localStorage.setItem('game', on ? 'trace' : 'pick'); } catch { /* remembering is optional */ }
+}
+$('game').onclick = () => setTraceGame(!traceGame);
+$('next-shape').onclick = () => app.next_shape();
+try { setTraceGame(localStorage.getItem('game') === 'trace'); } catch { setTraceGame(false); }
+
+function drawGame() {
+  const el = $('game-hud');
+  const [on, shape, progress, seconds, finished] = app.game_status();
+  el.hidden = !on;
+  if (!on) return;
+  const name = SHAPE_NAMES[shape];
+  el.classList.toggle('done', Boolean(finished));
+  el.querySelector('.what').textContent = finished ? `${name} traced!` : `Trace the ${name.toLowerCase()}`;
+  el.querySelector('.where').textContent = finished
+    ? `${seconds.toFixed(1)} s · Next shape for another, Reset to go again`
+    : seconds > 0
+      ? `${Math.floor(progress * 100)}% · ${seconds.toFixed(1)} s`
+      : 'Bring the gripper tip to the outline: the clock starts when you touch it';
+  el.querySelector('.conf div').style.width = `${progress * 100}%`;
+}
 $('clear-trail').onclick = () => app.clear_trail();
 let roarm = null;
 
@@ -288,7 +324,7 @@ function drawIntent() {
   const active = app.gesture_active();
   const powers = app.gesture_powers();
   const bands = app.gesture_bands();
-  const speed = (g) => Math.min(powers[g] / bands[3 * g + 2], 1);
+  const speed = (g) => Math.max(0, Math.min((powers[g] - bands[4 * g + 1]) / Math.max(bands[4 * g + 3] - bands[4 * g + 1], 1e-6), 1));
   const on = moves().map((_, g) => g).filter((g) => active[g]);
   const pct = (w) => `${Math.round(w * 100)}%`;
   el.classList.toggle('active', on.length > 0);
@@ -324,24 +360,29 @@ const channels = Array.from({ length: NUM_CH }, (_, ch) => {
   };
 });
 
+let siteGuess = Array(NUM_CH).fill(null);
+
 /**
  * Per channel: its strongest calibrated movement and that movement's joint (for
- * the digit array, its site comes first, since each electrode has a fixed muscle).
+ * the digit array, the site that movement points to comes first: a guess, since
+ * any electrode may be on any site, and nothing before calibration).
  */
 function refreshRoles() {
-  const learned = app.channel_gestures();
+  // digit array: the movement whose muscle the channel is guessed to sit over
+  const learned = isDigit() ? app.channel_sites() : app.channel_gestures();
+  siteGuess = guessSites();
   channels.forEach((c, ch) => {
     const g = learned[ch];
     const move = g >= 0 ? moves()[g]?.short ?? '' : '';
-    c.gesture.textContent = isDigit() ? DIGIT_SITES[ch] : move;
+    c.gesture.textContent = isDigit() ? (siteGuess[ch] ? `≈ ${siteGuess[ch]}` : '') : move;
     c.role.textContent = g >= 0 ? (isDigit() ? `${move} → ${jointFor(g)}` : jointFor(g))
       : app.gesture_calibrated() ? 'helper' : 'uncalibrated';
   });
 }
 refreshRoles();
 
-/** Where a channel's electrode sits in the current scheme. */
-const siteName = (ch) => (isDigit() ? `CH${ch + 1} (${DIGIT_SITES[ch].toLowerCase()})` : `CH${ch + 1}`);
+/** A channel, with the site calibration guessed it's on, if any. */
+const siteName = (ch) => (siteGuess[ch] ? `CH${ch + 1} (likely ${siteGuess[ch].toLowerCase()})` : `CH${ch + 1}`);
 
 // ---- power bars ----------------------------------------------------------------
 
@@ -485,39 +526,16 @@ $('simulate').onclick = () => {
   } else {
     startSimulator();
     setSource('emg');
-    setBci('Simulating a Cyton. Hold the joint keys or buttons to contract the mapped channels.');
+    setBci('Simulating a Cyton. The keys and buttons move the arm directly; the simulated person plays along with calibration.');
   }
   updateButtons();
 };
 
-// The electrode guide: on its own from the Electrode guide buttons, or as the
-// first page of a full calibration, which starts once the electrodes are confirmed.
+// The electrode guide: its own button, apart from starting a calibration.
 const guide = $('guide');
-let afterGuide = null;
-
-function showGuide(then = null) {
-  afterGuide = then;
-  guide.classList.toggle('gate', Boolean(then));
-  $('guide-gate').hidden = !then;
-  $('guide-caption').textContent = then
-    ? 'Put the electrodes on as shown, then continue to calibration.'
-    : 'Click anywhere or press Esc to close';
-  guide.hidden = false;
-}
-
-function closeGuide() {
-  guide.hidden = true;
-  afterGuide = null;
-}
-
-for (const b of document.querySelectorAll('.guide-open')) b.onclick = () => showGuide();
-guide.onclick = () => { if (!afterGuide) closeGuide(); };
-$('guide-cancel').onclick = closeGuide;
-$('guide-ready').onclick = () => {
-  const then = afterGuide;
-  closeGuide();
-  then();
-};
+const closeGuide = () => { guide.hidden = true; };
+for (const b of document.querySelectorAll('.guide-open')) b.onclick = () => { guide.hidden = false; };
+guide.onclick = closeGuide;
 addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeGuide();
 });
@@ -583,16 +601,6 @@ function simulatePatterns() {
       }
       steered.add(i);
     }
-  } else if (app.gesture_trained()) {
-    // keys: the axis key in a movement's direction performs it, at a little over its level
-    const powers = app.gesture_powers();
-    const bands = app.gesture_bands();
-    axesOf().forEach(([axis, dir], g) => {
-      if (!held.has(KEYS[axis][dir > 0 ? 0 : 1])) return;
-      if (shift) simDrive[g] = 1;
-      else steerSim(g, bands[3 * g + 2] * 1.15, powers[g], 0.2, 0.02);
-      steered.add(g);
-    });
   }
   simDrive.forEach((_, i) => { if (!steered.has(i)) simDrive[i] = 0; });
 }
@@ -1028,7 +1036,9 @@ function runMeta(name, mode, calibrationBefore) {
     ],
     placement: Array.from({ length: NUM_CH }, (_, ch) => ({
       channel: ch + 1,
-      site: digit ? DIGIT_SITES[ch] : 'any (calibration learns each gesture across all channels)',
+      site: digit
+        ? 'any guide site (guessed after calibration: result.json channelSites)'
+        : 'any (calibration learns each gesture across all channels)',
     })),
     movements: moves().map((m, g) => {
       const [axis, direction] = axesOf()[g];
@@ -1059,8 +1069,9 @@ function recordEnd(outcome) {
     reportFields: ['calibrated', 'faint', 'isolation', 'hits', 'trials', 'level', 'stasis', 'mixed'],
     calibrated: app.gesture_calibrated(),
     bands: [...app.gesture_bands()],
-    bandFields: ['stasis', 'restExit', 'level'],
+    bandFields: ['stasis', 'restExit', 'level', 'full'],
     channelGestures: [...app.channel_gestures()],
+    channelSites: guessSites(),
     compounds: [...app.compounds()],
     compoundFields: ['movement', 'movement', 'shareOfFirst'],
     stats: [...app.stats()],
@@ -1148,7 +1159,7 @@ $('run-name-cancel').onclick = () => {
 };
 
 $('gcal').onclick = () => askRunName(`${SET.label}: full`, (name) => {
-  showGuide(() => startCalibration(() => app.gesture_calibrate(true), 'full', name));
+  startCalibration(() => app.gesture_calibrate(true), 'full', name);
 });
 $('gtrain').onclick = () => askRunName(`${SET.label}: train only`, (name) => {
   startCalibration(() => app.gesture_train(), 'train only', name);
@@ -1346,7 +1357,10 @@ function frame(now) {
   const dt = (now - last) / 1000;
   last = now;
 
-  if (source === 'manual') {
+  // Simulate: the keys and buttons move the arm directly (calibration still drives it while it runs)
+  const direct = source === 'manual' || (sim && !coach.active);
+  app.set_use_emg(!direct);
+  if (direct) {
     for (let j = 0; j < GRIPPER; j++) app.set_input(j, keyAxis(j));
   }
   driveGripper();
@@ -1356,6 +1370,7 @@ function frame(now) {
   roarm?.update(app.joint_angles(), dt);
   drawCoach(now);
   drawIntent();
+  drawGame();
 
   if (now - lastUi >= UI_INTERVAL_MS) {
     lastUi = now;

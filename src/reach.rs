@@ -12,7 +12,7 @@
 
 use glam::Vec2;
 
-use crate::arm::{Arm, JOINTS, NUM_JOINTS};
+use crate::arm::{deg, Arm, JOINTS, NUM_JOINTS, TILT_MAX, TILT_MIN};
 
 /// The reach axis takes the shoulder's slot: the shoulder only moves as part of a reach.
 pub const REACH: usize = 1;
@@ -27,6 +27,8 @@ const LINE_HOLD: f32 = 3.0;
 const REAIM_S: f32 = 0.25;
 /// The tip further than this off the line: it was moved some other way, take a new one.
 const LINE_LOST_M: f32 = 0.02;
+/// A reach stops this far short of a tilt limit.
+const TILT_MARGIN: f32 = deg(1.0);
 
 #[derive(Default)]
 pub struct Reach {
@@ -67,7 +69,13 @@ impl Reach {
         let at_limit = |j: usize, s: f32| {
             (s < 0.0 && arm.angle(j) <= JOINTS[j].min + 1e-4) || (s > 0.0 && arm.angle(j) >= JOINTS[j].max - 1e-4)
         };
-        if at_limit(SHOULDER, s1) || at_limit(ELBOW, s2) {
+        // likewise at a tilt limit: the reach would turn the gripper further
+        // past it. Stopping a little short leaves room for the joints to coast
+        // to rest; held at the limit itself, the other joint would bend the path.
+        let tilting = w1 + w2;
+        let at_tilt = (tilting < 0.0 && arm.tilt() <= TILT_MIN + TILT_MARGIN)
+            || (tilting > 0.0 && arm.tilt() >= TILT_MAX - TILT_MARGIN);
+        if at_limit(SHOULDER, s1) || at_limit(ELBOW, s2) || at_tilt {
             return inputs;
         }
         // too fast for a joint: slow both, so the direction holds
@@ -147,6 +155,28 @@ mod tests {
         let (end, _) = arm.planar_tool();
         let moved = (end - start).normalize();
         assert!(moved.dot(dir) > 0.99, "along the aim: {moved} vs {dir}");
+    }
+
+    #[test]
+    fn reaching_stops_at_the_tilt_limit() {
+        // aimed steeply up, reaching out tips the gripper further up until the limit holds it
+        let mut arm = Arm::new();
+        arm.set_angles([0.0, deg(-30.0), deg(50.0), 0.0]);
+        let mut reach = Reach::default();
+        let (start, dir) = arm.planar_tool();
+        let mut worst = 0.0f32;
+        let mut stopped = arm.planar_tool().0;
+        for i in 0..240 {
+            run(&mut arm, &mut reach, [0.0, 1.0, 0.0, 0.0], 1.0 / 60.0);
+            assert!(arm.tilt() >= TILT_MIN - 1e-4, "{}°", arm.tilt().to_degrees());
+            worst = worst.max(off_line(&arm, start, dir));
+            if i == 180 {
+                stopped = arm.planar_tool().0;
+            }
+        }
+        assert!(arm.tilt() < TILT_MIN + deg(1.5), "never reached the limit: {}°", arm.tilt().to_degrees());
+        assert!((arm.planar_tool().0 - stopped).length() < 1e-4, "kept going after the limit");
+        assert!(worst < 0.006, "the path bent at the limit: {worst} m");
     }
 
     #[test]
